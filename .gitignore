@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+data/hub.db
+data/hub.db-shm
+data/hub.db-wal
+data/.agent-mail.token
+.env
+.env.local

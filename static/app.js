@@ -1,0 +1,1071 @@
+/* Agent Hub v3 Frontend Controller */
+
+let meta = null;
+let currentProjectId = null;
+let currentThread = "room-main";
+let state = null;
+let beadFilter = "all";
+let taskThreadsOpen = false;
+let lastMsgSignature = "";
+let sseSource = null;
+let logPollTimer = null;
+let viewingRunId = null;
+let lastAutoSuggestedMsgId = null;
+let projectDocsCache = [];
+let currentFileData = null;
+let fileShowRaw = false;
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+function escapeHtml(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatTime(iso) {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return iso;
+  }
+}
+
+function senderMeta(name) {
+  if (name === "project-owner") return { label: "你 (Owner)", cls: "ow", msgCls: "from-owner" };
+  if (name === "workbuddy-pm") return { label: "WorkBuddy / CodeBuddy", cls: "wb", msgCls: "from-workbuddy" };
+  if (name === "codex-dev") return { label: "Codex", cls: "cx", msgCls: "from-codex" };
+  if (name === "antigravity-arch") return { label: "Antigravity", cls: "ag", msgCls: "from-antigravity" };
+  return { label: name || "unknown", cls: "", msgCls: "" };
+}
+
+/* ---------- Full GFM Markdown Renderer (Tables, Lists, Headings, Code Copy) ---------- */
+
+const FILE_EXT_RE = /^(?:(?:main|codex|antigravity):)?(?:[a-zA-Z]:[\\/])?[\w./\\-]+\.(?:md|markdown|csv|tsv|json|py|js|ts|tsx|jsx|toml|ya?ml|txt|log|sh|ps1|sql|html|css|png|jpe?g|webp|gif|svg)(?:#L\d+(?:-L\d+)?)?$/i;
+
+function formatInline(raw) {
+  // 1) Extract markdown links before escaping so file:/// and relative doc links open in preview modal
+  const placeholders = [];
+  let work = String(raw || "");
+  work = work.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
+    const idx = placeholders.length;
+    if (/^https?:\/\//i.test(href)) {
+      placeholders.push(`<a href="${escapeHtml(href)}" target="_blank" style="color:#93c5fd">${escapeHtml(label)}</a>`);
+    } else {
+      const encoded = encodeURIComponent(href);
+      placeholders.push(`<a href="#" class="file-chip" onclick="openFileModal(decodeURIComponent('${encoded}')); return false;">📄 ${escapeHtml(label)}</a>`);
+    }
+    return `@@INLINE_${idx}@@`;
+  });
+
+  // 2) Extract inline code spans; auto-convert file paths into clickable preview chips
+  work = work.replace(/`([^`\n]+)`/g, (_, codeTxt) => {
+    const idx = placeholders.length;
+    const trimmed = codeTxt.trim();
+    if (FILE_EXT_RE.test(trimmed)) {
+      const encoded = encodeURIComponent(trimmed);
+      placeholders.push(`<button type="button" class="file-chip" onclick="openFileModal(decodeURIComponent('${encoded}'))">📄 ${escapeHtml(trimmed)}</button>`);
+    } else {
+      placeholders.push(`<code>${escapeHtml(codeTxt)}</code>`);
+    }
+    return `@@INLINE_${idx}@@`;
+  });
+
+  let s = escapeHtml(work);
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/@@INLINE_(\d+)@@/g, (_, i) => placeholders[parseInt(i, 10)] || "");
+  return s;
+}
+
+function renderMarkdown(md) {
+  const src = String(md || "").replace(/\r\n/g, "\n");
+  // Extract fenced code blocks first
+  const codeBlocks = [];
+  const placeholderSrc = src.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push({ lang: lang || "", code: code.replace(/\n$/, "") });
+    return `\n@@CODEBLOCK_${idx}@@\n`;
+  });
+
+  const lines = placeholderSrc.split("\n");
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) { i++; continue; }
+
+    // Code block placeholder
+    const cbMatch = trimmed.match(/^@@CODEBLOCK_(\d+)@@$/);
+    if (cbMatch) {
+      const blk = codeBlocks[parseInt(cbMatch[1], 10)];
+      const safeCode = escapeHtml(blk.code);
+      out.push(`<div class="code-wrap"><button class="copy-code-btn" onclick="copyCodeBlock(this)">复制</button><pre>${safeCode}</pre></div>`);
+      i++; continue;
+    }
+
+    // Horizontal rule
+    if (/^[-*_]{3,}$/.test(trimmed)) {
+      out.push("<hr/>");
+      i++; continue;
+    }
+
+    // Headings
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${formatInline(hMatch[2])}</h${lvl}>`);
+      i++; continue;
+    }
+
+    // Blockquote
+    if (trimmed.startsWith(">")) {
+      const qLines = [];
+      while (i < lines.length && lines[i].trim().startsWith(">")) {
+        qLines.push(formatInline(lines[i].trim().replace(/^>\s?/, "")));
+        i++;
+      }
+      out.push(`<blockquote>${qLines.join("<br/>")}</blockquote>`);
+      continue;
+    }
+
+    // GFM Table
+    if (trimmed.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1].trim())) {
+      const parseRow = r => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+      const headers = parseRow(trimmed);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim().includes("|") && !/^@@CODEBLOCK_/.test(lines[i].trim())) {
+        bodyRows.push(parseRow(lines[i]));
+        i++;
+      }
+      let tbl = "<table><thead><tr>" + headers.map(h => `<th>${formatInline(h)}</th>`).join("") + "</tr></thead><tbody>";
+      for (const row of bodyRows) {
+        tbl += "<tr>" + headers.map((_, idx) => `<td>${formatInline(row[idx] || "")}</td>`).join("") + "</tr>";
+      }
+      tbl += "</tbody></table>";
+      out.push(tbl);
+      continue;
+    }
+
+    // Unordered list
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        items.push(`<li>${formatInline(lines[i].replace(/^\s*[-*+]\s+/, ""))}</li>`);
+        i++;
+      }
+      out.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${formatInline(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+
+    // Paragraph
+    const pLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^#{1,4}\s+/.test(lines[i].trim()) &&
+      !/^[-*+]\s+/.test(lines[i].trim()) &&
+      !/^\d+\.\s+/.test(lines[i].trim()) &&
+      !/^@@CODEBLOCK_/.test(lines[i].trim()) &&
+      !lines[i].trim().startsWith(">") &&
+      !/^[-*_]{3,}$/.test(lines[i].trim())
+    ) {
+      if (lines[i].trim().includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1].trim())) break;
+      pLines.push(formatInline(lines[i]));
+      i++;
+    }
+    out.push(`<p>${pLines.join("<br/>")}</p>`);
+  }
+
+  return out.join("");
+}
+
+function copyCodeBlock(btn) {
+  const pre = btn.nextElementSibling;
+  if (!pre) return;
+  navigator.clipboard.writeText(pre.textContent || "").then(() => showToast("📋 代码已复制"));
+}
+
+/* ---------- Init & Project Switching ---------- */
+
+async function loadMeta(selectProjId = null) {
+  const r = await fetch("/api/meta");
+  meta = await r.json();
+
+  document.getElementById("wbModel").innerHTML = meta.models.workbuddy.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
+  document.getElementById("cxModel").innerHTML = meta.models.codex.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
+  document.getElementById("agModel").innerHTML = meta.models.antigravity.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
+
+  document.getElementById("wbCliHint").textContent = meta.cli_available.codebuddy
+    ? "✅ codebuddy CLI 已就绪"
+    : "ℹ️ 未检出 codebuddy CLI（使用桌面端 MCP）";
+
+  const pSel = document.getElementById("projectSelect");
+  const projects = meta.projects || [];
+  if (!projects.length) {
+    pSel.innerHTML = `<option value="">(暂无项目，请点击 + 项目)</option>`;
+    currentProjectId = null;
+    openProjectModal();
+    return;
+  }
+
+  pSel.innerHTML = projects.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join("");
+  const savedPid = selectProjId || localStorage.getItem("hub_v3_project_id");
+  const target = projects.find(p => p.id === savedPid) ? savedPid : projects[0].id;
+  pSel.value = target;
+  await switchProject(target);
+}
+
+async function switchProject(projectId) {
+  if (!projectId) return;
+  currentProjectId = projectId;
+  localStorage.setItem("hub_v3_project_id", projectId);
+  currentThread = localStorage.getItem(`hub_v3_thread_${projectId}`) || "room-main";
+  lastMsgSignature = "";
+  lastAutoSuggestedMsgId = null;
+  hideResumeBanner();
+  connectSSE(projectId);
+  await refreshState(true);
+  loadProjectDocs();
+}
+
+function connectSSE(projectId) {
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
+  const pill = document.getElementById("healthSse");
+  pill.className = "pill";
+  pill.textContent = "SSE 连接中";
+  sseSource = new EventSource(`/api/projects/${encodeURIComponent(projectId)}/events`);
+  sseSource.addEventListener("hello", () => {
+    pill.className = "pill ok";
+    pill.textContent = "● 实时推送";
+  });
+  sseSource.addEventListener("update", (ev) => {
+    refreshState(false);
+    try {
+      const data = JSON.parse(ev.data || "{}");
+      if (data.type === "thread_interrupted" && data.thread_id === currentThread) {
+        requestResumeSuggestion(false);
+      }
+    } catch {}
+  });
+  sseSource.onerror = () => {
+    pill.className = "pill warn";
+    pill.textContent = "● 重连中";
+  };
+}
+
+/* ---------- State Polling & Rendering ---------- */
+
+async function refreshState(force = false) {
+  if (!currentProjectId) return;
+  try {
+    const url = `/api/projects/${encodeURIComponent(currentProjectId)}/state?thread_id=${encodeURIComponent(currentThread)}${force ? "&force=1" : ""}`;
+    const r = await fetch(url);
+    state = await r.json();
+    if (!state.ok) return;
+    renderAll();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function applySettingsToUI(s) {
+  if (!s) return;
+  if (s.workbuddy) {
+    document.getElementById("wbAuto").checked = !!s.workbuddy.auto_dispatch;
+    document.getElementById("wbModel").value = s.workbuddy.model || "";
+    document.getElementById("wbPerm").value = s.workbuddy.permission_mode || "acceptEdits";
+  }
+  if (s.codex) {
+    document.getElementById("cxAuto").checked = !!s.codex.auto_dispatch;
+    document.getElementById("cxModel").value = s.codex.model || "";
+    document.getElementById("cxEffort").value = s.codex.effort || "high";
+    document.getElementById("cxSandbox").value = s.codex.sandbox || "workspace-write";
+    document.getElementById("cxApprove").checked = !!s.codex.approve_for_me;
+  }
+  if (s.antigravity) {
+    document.getElementById("agAuto").checked = !!s.antigravity.auto_dispatch;
+    document.getElementById("agModel").value = s.antigravity.model || "";
+    document.getElementById("agEffort").value = s.antigravity.effort || "high";
+    document.getElementById("agMode").value = s.antigravity.mode || "bypass";
+    document.getElementById("agSandbox").checked = !!s.antigravity.sandbox;
+  }
+  if (s.relay) {
+    document.getElementById("relayEnabled").checked = !!s.relay.enabled;
+    document.getElementById("relayMaxHops").value = String(s.relay.max_hops || 5);
+    document.getElementById("relayIdleMin").value = String(s.relay.idle_timeout_min || 15);
+    document.getElementById("relayMaxMin").value = String(s.relay.max_timeout_min || 60);
+  }
+}
+
+function renderAll() {
+  if (!state) return;
+  const proj = state.project;
+  document.getElementById("leftProjName").textContent = `📁 ${proj.name}`;
+  document.getElementById("leftProjName").title = proj.repo_path;
+  document.getElementById("openRawMailBtn").onclick = () => window.open(state.mail_ui_url, "_blank");
+
+  applySettingsToUI(proj.settings);
+
+  // Health & Relay badges
+  const hm = document.getElementById("healthMail");
+  hm.className = "pill " + (state.health.agent_mail ? "ok" : "err");
+  hm.textContent = state.health.agent_mail ? "● Agent Mail" : "● Mail 离线";
+
+  const relayCfg = proj.settings.relay || {};
+  const hops = (state.relay_counts && state.relay_counts[currentThread]) || 0;
+  const maxHops = relayCfg.max_hops || 5;
+  const rPill = document.getElementById("relayCounterPill");
+  rPill.textContent = `接力: ${hops}/${maxHops}`;
+  rPill.className = "pill " + (hops >= maxHops ? "err" : (relayCfg.enabled ? "ok" : ""));
+
+  // Left Sidebar: Group Channels vs Collapsible Task Threads
+  const groups = (state.channels && state.channels.groups) || [];
+  const tasks = (state.channels && state.channels.tasks) || [];
+  document.getElementById("groupCountBadge").textContent = String(groups.length);
+  document.getElementById("taskCountBadge").textContent = String(tasks.length);
+
+  document.getElementById("groupChannelList").innerHTML = groups.map(c => `
+    <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" onclick="selectThread('${escapeHtml(c.thread_id)}')">
+      <span class="channel-name"># ${escapeHtml(c.title || c.thread_id)}</span>
+      <span class="badge">${c.count}</span>
+    </div>
+  `).join("");
+
+  document.getElementById("taskThreadList").innerHTML = tasks.length ? tasks.map(c => {
+    const dotCls = c.task_status === "closed" ? "dot-closed" : (c.task_status === "in_progress" ? "dot-prog" : "dot-open");
+    return `
+      <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" onclick="selectThread('${escapeHtml(c.thread_id)}')" title="${escapeHtml(c.title)}">
+        <span class="dot-sm ${dotCls}"></span>
+        <span class="channel-name">${escapeHtml(c.thread_id)}</span>
+        <span class="badge">${c.count}</span>
+      </div>
+    `;
+  }).join("") : `<div style="font-size:11.5px; color:var(--muted); padding:4px 8px;">暂无任务归档线程</div>`;
+
+  // Roster + Individual Queued Items
+  const runsByAgent = { "workbuddy-pm": [], "codex-dev": [], "antigravity-arch": [] };
+  for (const r of state.active_runs || []) {
+    if (runsByAgent[r.agent]) runsByAgent[r.agent].push(r);
+  }
+  document.getElementById("rosterList").innerHTML = ["workbuddy-pm", "codex-dev", "antigravity-arch"].map(k => {
+    const sm = senderMeta(k);
+    const list = runsByAgent[k] || [];
+    const running = list.find(x => x.status === "running");
+    const queued = list.filter(x => x.status === "queued");
+    return `
+      <div class="roster-card">
+        <div class="roster-top">
+          <span class="msg-sender ${sm.cls}"><span class="dot-sm ${running ? "status-run" : "status-idle"}"></span> ${sm.label}</span>
+          <span class="badge">${running ? `运行 ${running.elapsed_sec}s` : (queued.length ? `排队 ${queued.length}` : "空闲")}</span>
+        </div>
+        ${list.map(r => `
+          <div class="queue-chip">
+            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer;" onclick="openLogModal('${escapeHtml(r.run_id)}')" title="点击查看实时日志">
+              ${r.status === "running" ? "▶" : "⏳"} #${escapeHtml(r.thread_id)} ${r.coalesced_count > 1 ? `(合并×${r.coalesced_count})` : ""}
+            </span>
+            <span style="display:flex; gap:4px; flex-shrink:0;">
+              <button class="small" style="padding:1px 5px;" onclick="openLogModal('${escapeHtml(r.run_id)}')">日志</button>
+              <button class="danger small" style="padding:1px 5px;" onclick="cancelRun('${escapeHtml(r.run_id)}')">${r.status === "queued" ? "移出" : "停"}</button>
+            </span>
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }).join("");
+
+  // Center: Messages
+  const kw = (document.getElementById("msgSearchInput").value || "").trim().toLowerCase();
+  const rawMsgs = state.messages || [];
+  const msgs = kw ? rawMsgs.filter(m => ((m.body_md || "") + " " + (m.subject || "") + " " + (m.from || "")).toLowerCase().includes(kw)) : rawMsgs;
+  document.getElementById("currentThreadTitle").textContent = `# ${currentThread}`;
+  document.getElementById("currentThreadCount").textContent = `${msgs.length} 条`;
+
+  const sig = currentProjectId + ":" + currentThread + ":" + kw + ":" + msgs.map(m => m.id).join(",");
+  if (sig !== lastMsgSignature) {
+    lastMsgSignature = sig;
+    const chatList = document.getElementById("chatList");
+    if (!msgs.length) {
+      chatList.innerHTML = `<div style="color:var(--muted); text-align:center; padding:48px 14px;">
+        频道 <code>#${escapeHtml(currentThread)}</code> 暂无消息。<br/>勾选下方收件智能体后即可发出第一条协作指令。
+      </div>`;
+    } else {
+      chatList.innerHTML = msgs.map(m => {
+        const sm = senderMeta(m.from);
+        const recs = (m.recipients || []).map(r => "@" + r).join(" ");
+        return `
+          <div class="msg ${sm.msgCls}">
+            <div class="msg-meta">
+              <span><span class="msg-sender ${sm.cls}">${sm.label}</span> <span style="opacity:.7">→ ${escapeHtml(recs)}</span> <span class="mono">#${m.id}</span></span>
+              <span>${formatTime(m.created_ts)}</span>
+            </div>
+            <div class="md-body">${renderMarkdown(m.body_md || m.subject || "")}</div>
+          </div>
+        `;
+      }).join("");
+    }
+    const sc = document.getElementById("chatScroll");
+    sc.scrollTop = sc.scrollHeight;
+
+    // Auto-trigger Smart Resume Banner if latest message indicates pause/timeout/error
+    const lastM = rawMsgs[rawMsgs.length - 1];
+    if (lastM && lastM.id !== lastAutoSuggestedMsgId) {
+      const txt = (lastM.subject || "") + " " + (lastM.body_md || "");
+      if (/(自动接力已达上限|执行超时|执行异常|no output produced|\[NEEDS-HUMAN\])/i.test(txt)) {
+        lastAutoSuggestedMsgId = lastM.id;
+        requestResumeSuggestion(false);
+      }
+    }
+  }
+
+  // Active Runs Banner (for current thread)
+  const banner = document.getElementById("activeBanner");
+  const activeHere = (state.active_runs || []).filter(r => r.thread_id === currentThread);
+  if (activeHere.length) {
+    banner.style.display = "flex";
+    banner.innerHTML = activeHere.map(r => `
+      <div style="display:flex; flex-direction:column; gap:4px;">
+        <div class="active-item">
+          <span>${r.status === "running" ? "▶" : "⏳"} <strong>${escapeHtml(r.agent)}</strong>（${r.status === "running" ? `运行 ${r.elapsed_sec}s · 静默 ${r.idle_sec}s` : "排队等待"}）<span class="mono">${escapeHtml(r.command_preview || "")}</span></span>
+          <span style="display:flex; gap:5px;">
+            <button class="small" onclick="openLogModal('${escapeHtml(r.run_id)}')">📜 实时日志</button>
+            <button class="danger small" onclick="cancelRun('${escapeHtml(r.run_id)}')">${r.status === "queued" ? "移出队列" : "停止"}</button>
+          </span>
+        </div>
+        ${r.output_tail ? `<div class="mono" style="background:#070b16; padding:5px 8px; border-radius:6px; white-space:pre-wrap; max-height:76px; overflow:hidden; font-size:11px;">${escapeHtml(r.output_tail)}</div>` : ""}
+      </div>
+    `).join("");
+  } else {
+    banner.style.display = "none";
+  }
+
+  // Right Tab 1: Beads
+  renderBeads();
+
+  // Right Tab 2: Worktrees
+  document.getElementById("worktreeList").innerHTML = (state.worktrees || []).map(w => `
+    <div class="card">
+      <div class="card-title">
+        <span>🌿 ${escapeHtml(w.name)} (${escapeHtml(w.branch || "?")})</span>
+        <span class="badge">${w.dirty_count || 0} 处变更</span>
+      </div>
+      <div class="mono" style="margin-top:3px; word-break:break-all;">${escapeHtml(w.path)}</div>
+      ${(w.dirty_files || []).length
+        ? `<pre style="margin:6px 0; padding:6px; background:#070b16; border-radius:6px; font-size:11px; overflow:auto; max-height:110px;">${escapeHtml(w.dirty_files.join("\n"))}</pre>`
+        : `<div style="color:#6ee7b7; font-size:11.5px; margin-top:5px;">工作区干净</div>`}
+      <div style="margin-top:5px; font-size:11px; color:var(--muted);">${(w.recent_commits || []).map(c => escapeHtml(c)).join("<br/>")}</div>
+      <div class="card-actions">
+        <button class="small" onclick="showDiff('${escapeHtml(w.name)}')">🔍 查看 Diff</button>
+      </div>
+    </div>
+  `).join("");
+
+  // Right Tab 3: Runs History
+  const runs = state.recent_runs || [];
+  document.getElementById("runsHistoryList").innerHTML = runs.length ? runs.map(r => {
+    const cls = r.status === "completed" ? "tag-closed" : (r.status === "running" ? "tag-prog" : (r.status === "queued" ? "tag-open" : "tag-fail"));
+    return `
+      <div class="card">
+        <div class="card-title">
+          <span>${escapeHtml(r.agent)} · <span class="mono">#${escapeHtml(r.thread_id)}</span></span>
+          <span class="tag ${cls}">${escapeHtml(r.status)} ${r.duration_sec ? r.duration_sec + "s" : ""}</span>
+        </div>
+        <div class="mono" style="margin-top:3px;">${formatTime(r.started_at)} · ${r.trigger_source === "relay" ? `自动接力 #${r.relay_hop}` : "人工触发"}</div>
+        ${r.error ? `<div style="color:#fda4af; font-size:11.5px; margin-top:4px;">${escapeHtml(r.error)}</div>` : ""}
+        <div class="card-actions">
+          <button class="small" onclick="openLogModal('${escapeHtml(r.run_id)}')">📜 查看完整日志</button>
+        </div>
+      </div>
+    `;
+  }).join("") : `<div style="color:var(--muted); text-align:center; padding:24px;">暂无历史运行日志</div>`;
+}
+
+function renderBeads() {
+  const all = state.beads || [];
+  const closedCnt = all.filter(b => b.status === "closed").length;
+  const pct = all.length ? Math.round((closedCnt / all.length) * 100) : 0;
+  document.getElementById("beadsProgressText").textContent = `总进度: ${closedCnt}/${all.length} (${pct}%)`;
+  document.getElementById("beadsProgressFill").style.width = `${pct}%`;
+
+  const filtered = beadFilter === "all" ? all : all.filter(b => b.status === beadFilter);
+  document.getElementById("beadsList").innerHTML = filtered.length ? filtered.map(b => {
+    const st = b.status || "open";
+    const cls = st === "closed" ? "tag-closed" : (st === "in_progress" ? "tag-prog" : "tag-open");
+    const nh = (b.labels || []).includes("needs-human");
+    const assignee = b.assignee || "antigravity-arch";
+    return `
+      <div class="card">
+        <div class="card-title">
+          <span>${escapeHtml(b.title || b.id)}</span>
+          <span class="tag ${cls}">${escapeHtml(st)}</span>
+        </div>
+        <div class="mono" style="margin-top:3px;">${escapeHtml(b.id)} ${b.assignee ? "· 👤 " + escapeHtml(b.assignee) : ""}</div>
+        ${nh ? `<div style="margin-top:4px;"><span class="tag tag-fail">⚠️ needs-human</span></div>` : ""}
+        <div class="card-actions">
+          <button class="small" onclick="selectThread('${escapeHtml(b.id)}')">💬 任务线程</button>
+          <button class="small" onclick="prefillTaskPrompt('${escapeHtml(b.id)}','${escapeHtml(assignee)}','${escapeHtml(b.title || "")}')">📝 填入指令</button>
+          ${st !== "closed" ? `<button class="small" onclick="beadAction('${escapeHtml(b.id)}','close')">✅ 关闭</button>` : ""}
+        </div>
+      </div>
+    `;
+  }).join("") : `<div style="color:var(--muted); text-align:center; padding:20px;">该筛选下暂无任务</div>`;
+}
+
+/* ---------- Smart Resume Suggester ---------- */
+
+async function requestResumeSuggestion(useAi = false) {
+  if (!currentProjectId) return;
+  const banner = document.getElementById("resumeBanner");
+  banner.style.display = "flex";
+  document.getElementById("resumeTitle").textContent = useAi ? "🧠 正在调用 AI 深度研判..." : "💡 正在分析中断现场与任务图...";
+  document.getElementById("aiRefineBtn").disabled = true;
+
+  try {
+    const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/suggest-resume`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thread_id: currentThread, use_ai: useAi }),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      document.getElementById("resumeTitle").textContent = "💡 研判失败";
+      document.getElementById("resumeDiag").textContent = d.error || "未知错误";
+      return;
+    }
+    document.getElementById("resumeTitle").textContent = `💡 ${d.reason || "续跑建议"}${d.ai_refined ? "（AI 深度研判）" : ""}`;
+    document.getElementById("resumeDiag").textContent = d.diagnosis || "";
+    const pills = document.getElementById("resumePills");
+    pills.innerHTML = (d.suggestions || []).map((s, idx) => `
+      <button class="resume-pill" onclick="applySuggestion(${idx})">
+        <strong>✨ ${escapeHtml(s.label)}</strong>
+        <span class="mono" style="margin-left:5px;">→ ${(s.targets || []).join(", ")}</span>
+      </button>
+    `).join("");
+    window._lastSuggestions = d.suggestions || [];
+  } finally {
+    document.getElementById("aiRefineBtn").disabled = false;
+  }
+}
+
+function applySuggestion(idx) {
+  const s = (window._lastSuggestions || [])[idx];
+  if (!s) return;
+  setSelectedTargets(s.targets || []);
+  const el = document.getElementById("chatInput");
+  el.value = s.prompt || "";
+  el.focus();
+  showToast("✅ 已填入建议指令与目标智能体，确认后按 Ctrl+Enter 发送");
+}
+
+function hideResumeBanner() {
+  document.getElementById("resumeBanner").style.display = "none";
+}
+
+/* ---------- Explicit Recipient Chips & Sending ---------- */
+
+function getSelectedTargets() {
+  return Array.from(document.querySelectorAll(".target-chip input:checked")).map(i => i.value);
+}
+
+function setSelectedTargets(targets) {
+  const set = new Set(targets);
+  document.querySelectorAll(".target-chip input").forEach(inp => {
+    inp.checked = set.has(inp.value);
+  });
+  syncTargetChips();
+}
+
+function syncTargetChips() {
+  document.querySelectorAll(".target-chip").forEach(lbl => {
+    const inp = lbl.querySelector("input");
+    lbl.classList.toggle("on", !!inp.checked);
+  });
+}
+
+function selectAllTargets(on) {
+  document.querySelectorAll(".target-chip input").forEach(inp => { inp.checked = on; });
+  syncTargetChips();
+}
+
+async function sendChat() {
+  if (!currentProjectId) return;
+  const el = document.getElementById("chatInput");
+  const text = el.value.trim();
+  const targets = getSelectedTargets();
+  if (!text) return;
+  if (!targets.length) {
+    showToast("⚠️ 请先在上方勾选至少一位接收智能体");
+    return;
+  }
+  const btn = document.getElementById("sendBtn");
+  btn.disabled = true;
+  try {
+    const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/chat/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text,
+        thread_id: currentThread,
+        targets,
+        importance: document.getElementById("msgImportance").value,
+      }),
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      showToast("❌ " + (d.error || "发送失败"));
+    } else {
+      el.value = "";
+      hideResumeBanner();
+      const dis = (d.dispatched || []).map(x => `${x.agent}${x.coalesced ? "(已合并)" : ""}`).join(", ");
+      showToast(dis ? `✅ 已发送并调度: ${dis}` : "✅ 消息已写入 Agent Mail");
+      lastMsgSignature = "";
+      await refreshState(true);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------- Config, Channels, Workers, Beads, Modals ---------- */
+
+async function saveProjectConfig() {
+  if (!currentProjectId) return;
+  const payload = {
+    workbuddy: {
+      auto_dispatch: document.getElementById("wbAuto").checked,
+      model: document.getElementById("wbModel").value,
+      permission_mode: document.getElementById("wbPerm").value,
+    },
+    codex: {
+      auto_dispatch: document.getElementById("cxAuto").checked,
+      model: document.getElementById("cxModel").value,
+      effort: document.getElementById("cxEffort").value,
+      sandbox: document.getElementById("cxSandbox").value,
+      approve_for_me: document.getElementById("cxApprove").checked,
+    },
+    antigravity: {
+      auto_dispatch: document.getElementById("agAuto").checked,
+      model: document.getElementById("agModel").value,
+      effort: document.getElementById("agEffort").value,
+      mode: document.getElementById("agMode").value,
+      sandbox: document.getElementById("agSandbox").checked,
+    },
+    relay: {
+      enabled: document.getElementById("relayEnabled").checked,
+      max_hops: parseInt(document.getElementById("relayMaxHops").value, 10) || 5,
+      idle_timeout_min: parseInt(document.getElementById("relayIdleMin").value, 10) || 15,
+      max_timeout_min: parseInt(document.getElementById("relayMaxMin").value, 10) || 60,
+    },
+  };
+  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const d = await r.json();
+  showToast(d.ok ? "✅ 项目配置已持久化保存" : "❌ 保存失败");
+}
+
+function selectThread(tid) {
+  currentThread = tid;
+  localStorage.setItem(`hub_v3_thread_${currentProjectId}`, tid);
+  lastMsgSignature = "";
+  lastAutoSuggestedMsgId = null;
+  hideResumeBanner();
+  refreshState(false);
+}
+
+function toggleTaskThreads() {
+  taskThreadsOpen = !taskThreadsOpen;
+  document.getElementById("taskThreadList").style.display = taskThreadsOpen ? "block" : "none";
+  document.getElementById("taskFoldTitle").textContent = (taskThreadsOpen ? "▾" : "▸") + " 🗂️ Beads 任务线程";
+}
+
+async function createChannelPrompt() {
+  if (!currentProjectId) return;
+  const name = prompt("输入新群聊频道名（如 feature-auth 或 sprint-2）：");
+  if (!name || !name.trim()) return;
+  const tid = name.trim().replace(/\s+/g, "-");
+  await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/channels`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ thread_id: tid, title: name.trim(), kind: "group" }),
+  });
+  selectThread(tid);
+}
+
+async function cancelRun(runId) {
+  const r = await fetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+  const d = await r.json();
+  showToast(d.ok ? (d.was_queued ? "🗑️ 已移出排队队列" : "⏹️ 已强制终止进程树") : "❌ " + (d.error || ""));
+  refreshState(false);
+}
+
+async function stopAllProjectWorkers() {
+  if (!currentProjectId || !confirm("确定关闭当前项目自动接力并停止全部运行与排队任务？")) return;
+  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/stop-all`, { method: "POST" });
+  const d = await r.json();
+  showToast(d.ok ? `⏹️ 已急停 ${d.killed.length} 个任务` : "❌ 急停失败");
+  refreshState(true);
+}
+
+function toggleNewBeadForm() {
+  const el = document.getElementById("newBeadCard");
+  el.style.display = el.style.display === "none" ? "block" : "none";
+}
+
+function setBeadFilter(f) {
+  beadFilter = f;
+  document.querySelectorAll(".filter-btn").forEach(b => b.classList.toggle("active", b.dataset.bf === f));
+  renderBeads();
+}
+
+async function createBead() {
+  const title = document.getElementById("bdTitle").value.trim();
+  const description = document.getElementById("bdDesc").value.trim();
+  const assignee = document.getElementById("bdAssignee").value;
+  if (!title) { showToast("请输入任务标题"); return; }
+  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/beads/create`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title, description, assignee }),
+  });
+  const d = await r.json();
+  if (d.ok) {
+    document.getElementById("bdTitle").value = "";
+    document.getElementById("bdDesc").value = "";
+    document.getElementById("newBeadCard").style.display = "none";
+    showToast("✅ 任务已创建");
+    refreshState(true);
+  } else {
+    showToast("❌ " + (d.error || ""));
+  }
+}
+
+async function beadAction(id, action) {
+  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/beads/action`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id, action }),
+  });
+  const d = await r.json();
+  showToast(d.ok ? `✅ ${id}: ${action}` : "❌ " + (d.error || ""));
+  refreshState(true);
+}
+
+function prefillTaskPrompt(taskId, assignee, title) {
+  const valid = ["workbuddy-pm", "codex-dev", "antigravity-arch"].includes(assignee) ? [assignee] : ["antigravity-arch"];
+  setSelectedTargets(valid);
+  const el = document.getElementById("chatInput");
+  el.value = `请运行 bd show ${taskId} 推进任务「${title}」，按 AGENTS.md 完成后汇报交付物与验证结果，并用 NEXT_HANDOFF: 交接下一环。`;
+  el.focus();
+  showToast(`📝 已填入 ${taskId} 指令`);
+}
+
+function switchTab(tab) {
+  const map = { beads: "Beads", docs: "Docs", wt: "Wt", runs: "Runs" };
+  Object.keys(map).forEach(t => {
+    const cap = map[t];
+    document.getElementById("tab" + cap).classList.toggle("active", t === tab);
+    document.getElementById("panel" + cap).style.display = t === tab ? "block" : "none";
+  });
+  if (tab === "docs") loadProjectDocs();
+}
+
+/* ---------- Project Docs Browser & File Preview Modal ---------- */
+
+async function loadProjectDocs() {
+  if (!currentProjectId) return;
+  try {
+    const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/files`);
+    const d = await r.json();
+    if (d.ok) {
+      projectDocsCache = d.files || [];
+      renderDocsList();
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function renderDocsList() {
+  const el = document.getElementById("docsList");
+  if (!el) return;
+  const kw = (document.getElementById("docSearchInput").value || "").trim().toLowerCase();
+  const list = kw
+    ? projectDocsCache.filter(f => (f.rel_path + " " + f.worktree).toLowerCase().includes(kw))
+    : projectDocsCache;
+  if (!list.length) {
+    el.innerHTML = `<div style="color:var(--muted); text-align:center; padding:24px;">暂无匹配文档</div>`;
+    return;
+  }
+  el.innerHTML = list.map(f => {
+    const kb = f.size >= 1024 ? (f.size / 1024).toFixed(1) + " KB" : f.size + " B";
+    const enc = encodeURIComponent(f.rel_path);
+    return `
+      <div class="card" style="cursor:pointer;" onclick="openFileModal(decodeURIComponent('${enc}'), '${escapeHtml(f.worktree)}')">
+        <div class="card-title">
+          <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">📄 ${escapeHtml(f.name)}</span>
+          <span class="badge">${escapeHtml(f.worktree)}</span>
+        </div>
+        <div class="mono" style="margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(f.rel_path)} · ${kb}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+function parseCsvRows(text, delim = ",") {
+  const rows = [];
+  let row = [], cell = "", inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+      else if (ch === '"') { inQuotes = false; }
+      else { cell += ch; }
+    } else {
+      if (ch === '"') { inQuotes = true; }
+      else if (ch === delim) { row.push(cell); cell = ""; }
+      else if (ch === "\n") { row.push(cell.replace(/\r$/, "")); rows.push(row); row = []; cell = ""; }
+      else { cell += ch; }
+    }
+  }
+  if (cell.length || row.length) { row.push(cell.replace(/\r$/, "")); rows.push(row); }
+  return rows.filter(r => r.some(c => c.trim() !== ""));
+}
+
+async function openFileModal(filePath, wt = "auto") {
+  if (!currentProjectId || !filePath) return;
+  fileShowRaw = false;
+  document.getElementById("fileModal").classList.add("open");
+  document.getElementById("fileModalTitle").textContent = `📄 加载中: ${filePath}`;
+  document.getElementById("fileModalWts").innerHTML = "";
+  document.getElementById("fileModalMeta").textContent = "";
+  document.getElementById("fileModalBody").innerHTML = `<div style="color:var(--muted); padding:24px;">正在从项目工作区读取文件...</div>`;
+
+  try {
+    const url = `/api/projects/${encodeURIComponent(currentProjectId)}/file?path=${encodeURIComponent(filePath)}&wt=${encodeURIComponent(wt)}`;
+    const r = await fetch(url);
+    const d = await r.json();
+    if (!d.ok) {
+      currentFileData = null;
+      document.getElementById("fileModalTitle").textContent = `⚠️ 无法预览: ${filePath}`;
+      document.getElementById("fileModalBody").innerHTML = `<div style="color:#fda4af; padding:16px;">${escapeHtml(d.error || "文件不存在")}</div>`;
+      document.getElementById("fileViewToggleBtn").style.display = "none";
+      return;
+    }
+    currentFileData = d;
+    renderFileModal();
+  } catch (e) {
+    document.getElementById("fileModalBody").innerHTML = `<div style="color:#fda4af; padding:16px;">读取异常: ${escapeHtml(String(e))}</div>`;
+  }
+}
+
+function renderFileModal() {
+  const d = currentFileData;
+  if (!d) return;
+  document.getElementById("fileModalTitle").textContent = `📄 ${d.rel_path}`;
+  const kb = d.size >= 1024 ? (d.size / 1024).toFixed(1) + " KB" : d.size + " B";
+  document.getElementById("fileModalMeta").textContent = `${d.abs_path}  ·  ${kb}${d.truncated ? "（文件超过 1 MB，已截断预览）" : ""}`;
+
+  const wts = d.available_worktrees || [d.worktree];
+  const enc = encodeURIComponent(d.rel_path);
+  document.getElementById("fileModalWts").innerHTML = wts.map(w => `
+    <button class="wt-pill ${w === d.worktree ? "active" : ""}" onclick="openFileModal(decodeURIComponent('${enc}'), '${escapeHtml(w)}')">${escapeHtml(w)}</button>
+  `).join("");
+
+  const toggleBtn = document.getElementById("fileViewToggleBtn");
+  const canRichRender = ["markdown", "csv", "json"].includes(d.kind);
+  toggleBtn.style.display = canRichRender ? "inline-block" : "none";
+  toggleBtn.textContent = fileShowRaw ? "渲染视图" : "查看原文";
+
+  const body = document.getElementById("fileModalBody");
+  if (d.kind === "image") {
+    body.innerHTML = `<img src="${d.data_uri}" alt="${escapeHtml(d.rel_path)}" />`;
+    return;
+  }
+  if (fileShowRaw || d.kind === "code") {
+    body.innerHTML = `<pre style="background:transparent; border:none; padding:0;">${escapeHtml(d.content)}</pre>`;
+    return;
+  }
+  if (d.kind === "markdown") {
+    body.innerHTML = `<div class="md-body">${renderMarkdown(d.content)}</div>`;
+    return;
+  }
+  if (d.kind === "json") {
+    let pretty = d.content;
+    try { pretty = JSON.stringify(JSON.parse(d.content), null, 2); } catch {}
+    body.innerHTML = `<pre style="background:transparent; border:none; padding:0;">${escapeHtml(pretty)}</pre>`;
+    return;
+  }
+  if (d.kind === "csv") {
+    const delim = d.ext === ".tsv" ? "\t" : ",";
+    const rows = parseCsvRows(d.content, delim);
+    if (!rows.length) {
+      body.innerHTML = `<div style="color:var(--muted);">空表格</div>`;
+      return;
+    }
+    const headers = rows[0];
+    const dataRows = rows.slice(1, 501);
+    let html = `<div class="md-body" style="overflow-x:auto;"><table><thead><tr>` + headers.map(h => `<th>${escapeHtml(h)}</th>`).join("") + `</tr></thead><tbody>`;
+    for (const r of dataRows) {
+      html += `<tr>` + headers.map((_, idx) => `<td>${escapeHtml(r[idx] || "")}</td>`).join("") + `</tr>`;
+    }
+    html += `</tbody></table>` + (rows.length > 501 ? `<div class="mono" style="margin-top:8px;">仅预览前 500 行（共 ${rows.length - 1} 行）</div>` : "") + `</div>`;
+    body.innerHTML = html;
+  }
+}
+
+function toggleFileRawView() {
+  fileShowRaw = !fileShowRaw;
+  renderFileModal();
+}
+
+function closeFileModal() {
+  document.getElementById("fileModal").classList.remove("open");
+}
+
+function copyFileContent() {
+  if (!currentFileData) return;
+  navigator.clipboard.writeText(currentFileData.content || "").then(() => showToast("📋 文件全文已复制"));
+}
+
+/* Project Modal */
+function openProjectModal() { document.getElementById("projectModal").classList.add("open"); }
+function closeProjectModal() { document.getElementById("projectModal").classList.remove("open"); }
+function switchPmTab(tab) {
+  document.getElementById("pmTabImport").classList.toggle("active", tab === "import");
+  document.getElementById("pmTabCreate").classList.toggle("active", tab === "create");
+  document.getElementById("pmBodyImport").style.display = tab === "import" ? "flex" : "none";
+  document.getElementById("pmBodyCreate").style.display = tab === "create" ? "flex" : "none";
+}
+
+async function submitImportProject() {
+  const repo_path = document.getElementById("impRepoPath").value.trim();
+  const name = document.getElementById("impName").value.trim();
+  const ensure_mail = document.getElementById("impEnsureMail").checked;
+  if (!repo_path) { showToast("请填写本地项目路径"); return; }
+  const r = await fetch("/api/projects/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ repo_path, name, ensure_mail }),
+  });
+  const d = await r.json();
+  if (!d.ok) { showToast("❌ " + (d.error || "")); return; }
+  closeProjectModal();
+  showToast(`✅ 已导入项目 ${d.project.name}`);
+  await loadMeta(d.project.id);
+}
+
+async function submitCreateProject() {
+  const name = document.getElementById("crtName").value.trim();
+  const parent_dir = document.getElementById("crtParent").value.trim();
+  if (!name) { showToast("请填写项目名称"); return; }
+  const btn = document.getElementById("crtSubmitBtn");
+  btn.disabled = true;
+  btn.textContent = "创建中...";
+  try {
+    const r = await fetch("/api/projects/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, parent_dir }),
+    });
+    const d = await r.json();
+    if (!d.ok) { showToast("❌ " + (d.error || "")); return; }
+    closeProjectModal();
+    showToast(`🎉 已新建三端隔离项目 ${d.project.name}`);
+    await loadMeta(d.project.id);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "一键创建并切换";
+  }
+}
+
+/* Live Log Modal */
+async function openLogModal(runId) {
+  viewingRunId = runId;
+  document.getElementById("logModal").classList.add("open");
+  await fetchLogModal();
+  if (logPollTimer) clearInterval(logPollTimer);
+  logPollTimer = setInterval(fetchLogModal, 2000);
+}
+
+async function fetchLogModal() {
+  if (!viewingRunId) return;
+  const r = await fetch(`/api/runs/${encodeURIComponent(viewingRunId)}/log`);
+  const d = await r.json();
+  if (!d.ok) return;
+  const run = d.run;
+  document.getElementById("logModalTitle").textContent = `📜 ${run.agent} · #${run.thread_id} · ${run.status} (${run.run_id})`;
+  const body = document.getElementById("logModalBody");
+  const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
+  body.textContent = (run.command_preview ? `$ ${run.command_preview}\n${"=".repeat(60)}\n` : "") + (run.full_log || run.output_tail || "(暂无输出)");
+  if (atBottom) body.scrollTop = body.scrollHeight;
+  if (run.status !== "running" && run.status !== "queued" && logPollTimer) {
+    clearInterval(logPollTimer);
+    logPollTimer = null;
+  }
+}
+
+function closeLogModal() {
+  document.getElementById("logModal").classList.remove("open");
+  viewingRunId = null;
+  if (logPollTimer) { clearInterval(logPollTimer); logPollTimer = null; }
+}
+
+function copyLogModal() {
+  navigator.clipboard.writeText(document.getElementById("logModalBody").textContent || "").then(() => showToast("📋 完整日志已复制"));
+}
+
+/* Diff Modal */
+async function showDiff(wtName) {
+  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/worktrees/${encodeURIComponent(wtName)}/diff`);
+  const d = await r.json();
+  document.getElementById("diffModalTitle").textContent = `Git Diff — ${wtName} (${d.path || ""})`;
+  document.getElementById("diffModalBody").textContent = (d.status ? "=== STATUS ===\n" + d.status + "\n" : "") + (d.diff || d.error || "");
+  document.getElementById("diffModal").classList.add("open");
+}
+function closeDiff() { document.getElementById("diffModal").classList.remove("open"); }
+
+/* Event Bindings */
+document.getElementById("projectSelect").addEventListener("change", (e) => switchProject(e.target.value));
+document.getElementById("toggleCfgBtn").onclick = () => document.getElementById("configStrip").classList.toggle("collapsed");
+document.getElementById("msgSearchInput").addEventListener("input", () => { lastMsgSignature = ""; renderAll(); });
+document.getElementById("docSearchInput").addEventListener("input", () => renderDocsList());
+document.getElementById("chatInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChat(); }
+});
+["wbAuto","wbModel","wbPerm","cxAuto","cxModel","cxEffort","cxSandbox","cxApprove","agAuto","agModel","agEffort","agMode","agSandbox","relayEnabled","relayMaxHops","relayIdleMin","relayMaxMin"].forEach(id => {
+  document.getElementById(id).addEventListener("change", saveProjectConfig);
+});
+
+(async function boot() {
+  await loadMeta();
+  // Lightweight fallback sync every 6s (SSE handles immediate events)
+  setInterval(() => refreshState(false), 6000);
+})();

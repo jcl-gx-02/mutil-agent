@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agent Hub v3 — 多项目智能体协作平台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<div class="app">
+  <!-- Top Bar -->
+  <div class="topbar">
+    <div class="brand-group">
+      <span class="brand-dot"></span>
+      <span class="brand-title">Agent Hub</span>
+      <span class="badge">v3</span>
+      <select id="projectSelect" class="proj-select" title="切换项目"></select>
+      <button class="small primary" onclick="openProjectModal()">+ 项目</button>
+    </div>
+
+    <div class="controls-bar">
+      <span id="healthMail" class="pill">Agent Mail</span>
+      <span id="healthSse" class="pill">实时流</span>
+      <label class="pill" style="cursor:pointer; color:#e7edf8; border-color:rgba(99,102,241,.45);">
+        <input type="checkbox" id="relayEnabled" /> 🔁 自动接力
+      </label>
+      <select id="relayMaxHops" title="单线程最大自动接力轮次" style="font-size:11.5px; padding:3px 6px;">
+        <option value="2">上限 2 轮</option>
+        <option value="3">上限 3 轮</option>
+        <option value="5">上限 5 轮</option>
+        <option value="8">上限 8 轮</option>
+        <option value="12">上限 12 轮</option>
+      </select>
+      <select id="relayIdleMin" title="静默无输出超时" style="font-size:11.5px; padding:3px 6px;">
+        <option value="5">静默 5分</option>
+        <option value="10">静默 10分</option>
+        <option value="15">静默 15分</option>
+        <option value="30">静默 30分</option>
+      </select>
+      <select id="relayMaxMin" title="单次总时长上限" style="font-size:11.5px; padding:3px 6px;">
+        <option value="20">总限 20分</option>
+        <option value="30">总限 30分</option>
+        <option value="60">总限 60分</option>
+        <option value="120">总限 120分</option>
+      </select>
+      <span id="relayCounterPill" class="pill">接力: 0/5</span>
+      <button class="danger small" onclick="stopAllProjectWorkers()">⏹️ 急停</button>
+      <button id="toggleCfgBtn" class="small">⚙️ 模型与权限</button>
+      <button id="openRawMailBtn" class="small">📬 /mail</button>
+    </div>
+  </div>
+
+  <!-- Collapsible Model & Permission Strip -->
+  <div id="configStrip" class="config-strip collapsed">
+    <div class="cfg-card wb">
+      <div class="cfg-head">
+        <span style="color:var(--workbuddy)">● WorkBuddy / CodeBuddy (需求·文档·数据)</span>
+        <label class="switch"><input type="checkbox" id="wbAuto" /> CLI自动应答</label>
+      </div>
+      <div class="cfg-row">
+        <select id="wbModel"></select>
+        <select id="wbPerm">
+          <option value="plan">plan（只读）</option>
+          <option value="acceptEdits">acceptEdits（自动改文件）</option>
+          <option value="auto">auto（智能审批）</option>
+          <option value="bypassPermissions">bypassPermissions（全自动 -y）</option>
+        </select>
+      </div>
+      <div class="cfg-row" style="font-size:11px; color:var(--muted); justify-content:space-between;">
+        <span id="wbCliHint">检测 CLI...</span>
+        <button class="small" onclick="saveProjectConfig()">保存</button>
+      </div>
+    </div>
+
+    <div class="cfg-card cx">
+      <div class="cfg-head">
+        <span style="color:var(--codex)">● Codex (独立分支编码·单测)</span>
+        <label class="switch"><input type="checkbox" id="cxAuto" /> CLI自动应答</label>
+      </div>
+      <div class="cfg-row">
+        <select id="cxModel"></select>
+        <select id="cxEffort">
+          <option value="low">推理: low</option>
+          <option value="medium">推理: medium</option>
+          <option value="high">推理: high</option>
+          <option value="xhigh">推理: xhigh</option>
+        </select>
+      </div>
+      <div class="cfg-row">
+        <select id="cxSandbox">
+          <option value="read-only">read-only（只读）</option>
+          <option value="workspace-write">workspace-write（仅本Worktree）</option>
+          <option value="danger-full-access">danger-full-access（完全权限）</option>
+        </select>
+        <label class="switch"><input type="checkbox" id="cxApprove" /> 自动审批</label>
+        <button class="small" onclick="saveProjectConfig()">保存</button>
+      </div>
+    </div>
+
+    <div class="cfg-card ag">
+      <div class="cfg-head">
+        <span style="color:var(--antigravity)">● Antigravity (架构·联调·Review)</span>
+        <label class="switch"><input type="checkbox" id="agAuto" /> CLI自动应答</label>
+      </div>
+      <div class="cfg-row">
+        <select id="agModel"></select>
+        <select id="agEffort">
+          <option value="low">推理: low</option>
+          <option value="medium">推理: medium</option>
+          <option value="high">推理: high</option>
+          <option value="xhigh">推理: xhigh</option>
+        </select>
+      </div>
+      <div class="cfg-row">
+        <select id="agMode">
+          <option value="plan">plan（只读规划）</option>
+          <option value="accept-edits">accept-edits（自动改文件）</option>
+          <option value="auto">auto（自动执行）</option>
+          <option value="bypass">bypass（全自动免弹窗）</option>
+        </select>
+        <label class="switch"><input type="checkbox" id="agSandbox" /> 沙箱</label>
+        <button class="small" onclick="saveProjectConfig()">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3-Column Workspace -->
+  <div class="workspace">
+    <!-- Left Sidebar -->
+    <div class="col">
+      <div class="col-header">
+        <span id="leftProjName" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">项目导航</span>
+        <button class="small" onclick="createChannelPrompt()">+ 频道</button>
+      </div>
+
+      <div class="scroll" style="padding:8px;">
+        <div class="nav-section-head">
+          <span>💬 群聊频道</span>
+          <span id="groupCountBadge" class="badge">0</span>
+        </div>
+        <div id="groupChannelList"></div>
+
+        <div class="nav-section-head" onclick="toggleTaskThreads()">
+          <span id="taskFoldTitle">▸ 🗂️ Beads 任务线程</span>
+          <span id="taskCountBadge" class="badge">0</span>
+        </div>
+        <div id="taskThreadList" style="display:none;"></div>
+      </div>
+
+      <div class="roster-box">
+        <div style="font-weight:600; margin-bottom:6px; font-size:12px;">🤖 三端执行与排队队列</div>
+        <div id="rosterList"></div>
+      </div>
+    </div>
+
+    <!-- Center Column: Group Chat -->
+    <div class="col">
+      <div class="col-header">
+        <div style="display:flex; align-items:center; gap:7px; min-width:0;">
+          <span id="currentThreadTitle" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"># room-main</span>
+          <span id="currentThreadCount" class="badge">0</span>
+        </div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <input type="text" id="msgSearchInput" placeholder="🔍 过滤消息..." style="width:155px; padding:3px 7px; font-size:12px;" />
+          <button class="small" onclick="refreshState(true)">🔄</button>
+        </div>
+      </div>
+
+      <div id="chatScroll" class="scroll">
+        <div id="chatList" class="chat-list"></div>
+      </div>
+
+      <!-- Active Runs Live Banner -->
+      <div id="activeBanner" class="active-banner"></div>
+
+      <!-- Smart Resume Suggester Banner -->
+      <div id="resumeBanner" class="resume-banner">
+        <div class="resume-head">
+          <span id="resumeTitle">💡 智能续跑建议</span>
+          <div style="display:flex; gap:6px;">
+            <button id="aiRefineBtn" class="small" onclick="requestResumeSuggestion(true)">🧠 AI 深度研判</button>
+            <button class="small" onclick="hideResumeBanner()">收起</button>
+          </div>
+        </div>
+        <div id="resumeDiag" class="resume-diag"></div>
+        <div id="resumePills" class="resume-pills"></div>
+      </div>
+
+      <!-- Composer with Explicit Target Chips -->
+      <div class="composer">
+        <div class="target-bar">
+          <span style="color:var(--muted); font-size:11.5px;">发送给（防误召唤）：</span>
+          <label id="chip-wb" class="target-chip wb on"><input type="checkbox" value="workbuddy-pm" checked onchange="syncTargetChips()" /> WorkBuddy</label>
+          <label id="chip-cx" class="target-chip cx on"><input type="checkbox" value="codex-dev" checked onchange="syncTargetChips()" /> Codex</label>
+          <label id="chip-ag" class="target-chip ag on"><input type="checkbox" value="antigravity-arch" checked onchange="syncTargetChips()" /> Antigravity</label>
+          <button class="small" onclick="selectAllTargets(true)">全选</button>
+          <button class="small" onclick="selectAllTargets(false)">清空</button>
+          <button class="small" style="margin-left:auto; border-color:rgba(99,102,241,.55); color:#c7d2fe;" onclick="requestResumeSuggestion(false)">✨ 续跑建议</button>
+          <select id="msgImportance" style="font-size:11.5px; padding:2px 6px;">
+            <option value="normal">普通</option>
+            <option value="high">高优</option>
+            <option value="urgent">紧急</option>
+          </select>
+        </div>
+        <div class="composer-row">
+          <textarea id="chatInput" placeholder="输入协作指令（上方勾选谁才会唤醒谁，正文提到其他端不会误触发；Ctrl+Enter 发送）"></textarea>
+          <button id="sendBtn" class="primary" style="height:62px; padding:0 18px;" onclick="sendChat()">发送</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right Sidebar -->
+    <div class="col">
+      <div class="tabs">
+        <div id="tabBeads" class="tab active" onclick="switchTab('beads')">📋 任务</div>
+        <div id="tabDocs" class="tab" onclick="switchTab('docs')">📄 文档</div>
+        <div id="tabWt" class="tab" onclick="switchTab('wt')">🌿 分支</div>
+        <div id="tabRuns" class="tab" onclick="switchTab('runs')">📜 日志</div>
+      </div>
+
+      <!-- Tab 1: Beads -->
+      <div id="panelBeads" class="scroll">
+        <div style="display:flex; justify-content:space-between; align-items:center; font-size:12px;">
+          <span id="beadsProgressText">进度: 0/0</span>
+          <button class="small" onclick="toggleNewBeadForm()">+ 新建任务</button>
+        </div>
+        <div class="progress-bar"><div id="beadsProgressFill" class="progress-fill" style="width:0%"></div></div>
+        <div class="filter-row">
+          <button class="filter-btn active" data-bf="all" onclick="setBeadFilter('all')">全部</button>
+          <button class="filter-btn" data-bf="in_progress" onclick="setBeadFilter('in_progress')">进行中</button>
+          <button class="filter-btn" data-bf="open" onclick="setBeadFilter('open')">待开工</button>
+          <button class="filter-btn" data-bf="closed" onclick="setBeadFilter('closed')">已完成</button>
+        </div>
+
+        <div id="newBeadCard" class="card" style="display:none; background:#0b1222;">
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <input type="text" id="bdTitle" placeholder="任务标题" />
+            <input type="text" id="bdDesc" placeholder="描述与验收标准（可选）" />
+            <div style="display:flex; gap:6px;">
+              <select id="bdAssignee" style="flex:1;">
+                <option value="">未指派</option>
+                <option value="workbuddy-pm">workbuddy-pm</option>
+                <option value="codex-dev">codex-dev</option>
+                <option value="antigravity-arch">antigravity-arch</option>
+              </select>
+              <button class="primary small" onclick="createBead()">创建</button>
+            </div>
+          </div>
+        </div>
+        <div id="beadsList"></div>
+      </div>
+
+      <!-- Tab 2: Docs Browser -->
+      <div id="panelDocs" class="scroll" style="display:none;">
+        <div style="display:flex; gap:6px; margin-bottom:8px;">
+          <input type="text" id="docSearchInput" placeholder="🔍 搜索报告/文档 (如 final.md)..." style="flex:1; font-size:12px; padding:4px 7px;" />
+          <button class="small" onclick="loadProjectDocs()">🔄</button>
+        </div>
+        <div id="docsList"></div>
+      </div>
+
+      <!-- Tab 3: Worktrees -->
+      <div id="panelWt" class="scroll" style="display:none;">
+        <div id="worktreeList"></div>
+      </div>
+
+      <!-- Tab 3: Runs History -->
+      <div id="panelRuns" class="scroll" style="display:none;">
+        <div id="runsHistoryList"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Project Manager Modal -->
+<div id="projectModal" class="modal-bg" onclick="if(event.target===this) closeProjectModal()">
+  <div class="modal sm">
+    <div class="col-header">
+      <span>📁 项目管理（导入或新建三端隔离项目）</span>
+      <button class="small" onclick="closeProjectModal()">关闭</button>
+    </div>
+    <div class="tabs">
+      <div id="pmTabImport" class="tab active" onclick="switchPmTab('import')">导入已有项目</div>
+      <div id="pmTabCreate" class="tab" onclick="switchPmTab('create')">一键新建项目</div>
+    </div>
+    <div id="pmBodyImport" class="modal-body">
+      <div class="field">
+        <label>本地项目主仓库路径（自动探测同级 -codex / -antigravity worktree）</label>
+        <input type="text" id="impRepoPath" placeholder="例如：C:\projects\my-app" />
+      </div>
+      <div class="field">
+        <label>显示名称（可选，默认取目录名）</label>
+        <input type="text" id="impName" placeholder="例如：my-app" />
+      </div>
+      <label class="switch"><input type="checkbox" id="impEnsureMail" /> 同时在 Agent Mail 注册该项目与三端身份</label>
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button onclick="closeProjectModal()">取消</button>
+        <button class="primary" onclick="submitImportProject()">导入并切换</button>
+      </div>
+    </div>
+    <div id="pmBodyCreate" class="modal-body" style="display:none;">
+      <div class="field">
+        <label>新项目名称（字母/数字/连字符，例如 demo-app）</label>
+        <input type="text" id="crtName" placeholder="例如：demo-app" />
+      </div>
+      <div class="field">
+        <label>父目录路径（将在其下生成 &lt;name&gt;、&lt;name&gt;-codex、&lt;name&gt;-antigravity）</label>
+        <input type="text" id="crtParent" placeholder="留空默认使用用户主目录下的 projects 文件夹" />
+      </div>
+      <div style="font-size:11.5px; color:var(--muted);">
+        自动完成：<code>git init -b main</code> · <code>bd init</code> · 创建 <code>docs/data/reports</code> · 生成 <code>AGENTS.md</code> 与 <code>.codex/config.toml</code> · 创建 2 个隔离 Worktree · 注册 Agent Mail。
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button onclick="closeProjectModal()">取消</button>
+        <button id="crtSubmitBtn" class="primary" onclick="submitCreateProject()">一键创建并切换</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Live Terminal Log Drawer Modal -->
+<div id="logModal" class="modal-bg" onclick="if(event.target===this) closeLogModal()">
+  <div class="modal">
+    <div class="col-header">
+      <span id="logModalTitle">终端执行日志</span>
+      <div style="display:flex; gap:6px;">
+        <button class="small" onclick="copyLogModal()">📋 复制日志</button>
+        <button class="small" onclick="closeLogModal()">关闭</button>
+      </div>
+    </div>
+    <pre id="logModalBody"></pre>
+  </div>
+</div>
+
+<!-- Diff Modal -->
+<div id="diffModal" class="modal-bg" onclick="if(event.target===this) closeDiff()">
+  <div class="modal">
+    <div class="col-header">
+      <span id="diffModalTitle">Git Diff</span>
+      <button class="small" onclick="closeDiff()">关闭</button>
+    </div>
+    <pre id="diffModalBody"></pre>
+  </div>
+</div>
+
+<!-- File Preview Modal (Markdown / CSV / JSON / Code / Image) -->
+<div id="fileModal" class="modal-bg" onclick="if(event.target===this) closeFileModal()">
+  <div class="modal" style="width:min(1060px, 94vw); max-height:90vh;">
+    <div class="col-header" style="flex-wrap:wrap;">
+      <div style="display:flex; align-items:center; gap:8px; min-width:0; flex:1;">
+        <span id="fileModalTitle" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">📄 文件预览</span>
+        <span id="fileModalWts" style="display:flex; gap:4px;"></span>
+      </div>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <button id="fileViewToggleBtn" class="small" onclick="toggleFileRawView()" style="display:none;">查看原文</button>
+        <button class="small" onclick="copyFileContent()">📋 复制全文</button>
+        <button class="small" onclick="closeFileModal()">关闭</button>
+      </div>
+    </div>
+    <div id="fileModalMeta" class="mono" style="padding:5px 14px; background:#0d1426; border-bottom:1px solid var(--border); font-size:11px;"></div>
+    <div id="fileModalBody" class="file-modal-body"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

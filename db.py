@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""
+SQLite persistence layer for Agent Hub v3.
+Zero external dependencies (Python stdlib sqlite3, WAL mode, thread-safe).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+HUB_ROOT = Path(__file__).resolve().parent
+DATA_DIR = HUB_ROOT / "data"
+DB_PATH = DATA_DIR / "hub.db"
+
+DEFAULT_PROJECT_SETTINGS: dict[str, Any] = {
+    "workbuddy": {
+        "auto_dispatch": True,
+        "model": "",
+        "permission_mode": "acceptEdits",
+    },
+    "codex": {
+        "auto_dispatch": True,
+        "model": "",
+        "effort": "high",
+        "sandbox": "workspace-write",
+        "approve_for_me": True,
+    },
+    "antigravity": {
+        "auto_dispatch": True,
+        "model": "",
+        "effort": "high",
+        "mode": "bypass",
+        "sandbox": False,
+    },
+    "relay": {
+        "enabled": True,
+        "max_hops": 5,
+        "idle_timeout_min": 15,
+        "max_timeout_min": 60,
+    },
+}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def deep_merge_settings(saved: dict[str, Any] | None) -> dict[str, Any]:
+    merged = json.loads(json.dumps(DEFAULT_PROJECT_SETTINGS))
+    if isinstance(saved, dict):
+        for k, v in saved.items():
+            if k in merged and isinstance(v, dict):
+                merged[k].update(v)
+    return merged
+
+
+class HubDB:
+    def __init__(self, db_path: Path = DB_PATH) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA foreign_keys=ON;")
+            cur.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    repo_path TEXT NOT NULL UNIQUE,
+                    worktree_codex TEXT NOT NULL,
+                    worktree_antigravity TEXT NOT NULL,
+                    project_key TEXT NOT NULL,
+                    settings_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    archived INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS channels (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'group',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(project_id, thread_id),
+                    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    trigger_source TEXT NOT NULL DEFAULT 'human',
+                    relay_hop INTEGER NOT NULL DEFAULT 0,
+                    command_preview TEXT NOT NULL DEFAULT '',
+                    prompt_summary TEXT NOT NULL DEFAULT '',
+                    output_tail TEXT NOT NULL DEFAULT '',
+                    full_log TEXT NOT NULL DEFAULT '',
+                    final_reply TEXT NOT NULL DEFAULT '',
+                    error TEXT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    duration_sec INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_runs_proj_time
+                    ON runs(project_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS relay_state (
+                    project_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    hop_count INTEGER NOT NULL DEFAULT 0,
+                    last_pause_reason TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(project_id, thread_id),
+                    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+                );
+                """
+            )
+            # Mark any leftover running/queued runs from a previous crash as interrupted
+            cur.execute(
+                """
+                UPDATE runs
+                SET status = 'failed',
+                    error = COALESCE(error, '服务重启，上次后台任务已中断'),
+                    finished_at = COALESCE(finished_at, ?)
+                WHERE status IN ('running', 'queued')
+                """,
+                (utc_now(),),
+            )
+            self._conn.commit()
+
+    # ---------- Projects ----------
+
+    def list_projects(self, include_archived: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            sql = "SELECT * FROM projects"
+            if not include_archived:
+                sql += " WHERE archived = 0"
+            sql += " ORDER BY created_at ASC"
+            rows = self._conn.execute(sql).fetchall()
+            return [self._row_to_project(r) for r in rows]
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            return self._row_to_project(row) if row else None
+
+    def get_project_by_path(self, repo_path: str) -> dict[str, Any] | None:
+        norm = str(Path(repo_path).resolve())
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM projects WHERE lower(repo_path) = lower(?)", (norm,)).fetchone()
+            return self._row_to_project(row) if row else None
+
+    def create_project(
+        self,
+        name: str,
+        repo_path: str,
+        worktree_codex: str,
+        worktree_antigravity: str,
+        project_key: str | None = None,
+        settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        norm_repo = str(Path(repo_path).resolve())
+        existing = self.get_project_by_path(norm_repo)
+        if existing:
+            return existing
+
+        pid = "proj-" + uuid.uuid4().hex[:8]
+        now = utc_now()
+        merged_settings = deep_merge_settings(settings)
+        pkey = project_key or norm_repo
+
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO projects (
+                    id, name, repo_path, worktree_codex, worktree_antigravity,
+                    project_key, settings_json, created_at, archived
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    pid,
+                    name.strip(),
+                    norm_repo,
+                    str(Path(worktree_codex).resolve()),
+                    str(Path(worktree_antigravity).resolve()),
+                    pkey,
+                    json.dumps(merged_settings, ensure_ascii=False),
+                    now,
+                ),
+            )
+            # Create default group channel
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO channels (id, project_id, thread_id, title, kind, pinned, archived, created_at)
+                VALUES (?, ?, 'room-main', '主群聊', 'group', 1, 0, ?)
+                """,
+                ("ch-" + uuid.uuid4().hex[:8], pid, now),
+            )
+            self._conn.commit()
+        return self.get_project(pid)  # type: ignore[return-value]
+
+    def update_project_settings(self, project_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+        with self._lock:
+            proj = self.get_project(project_id)
+            if not proj:
+                return None
+            current = deep_merge_settings(proj["settings"])
+            for k, v in patch.items():
+                if k in current and isinstance(v, dict):
+                    current[k].update(v)
+            self._conn.execute(
+                "UPDATE projects SET settings_json = ? WHERE id = ?",
+                (json.dumps(current, ensure_ascii=False), project_id),
+            )
+            self._conn.commit()
+            return current
+
+    def archive_project(self, project_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("UPDATE projects SET archived = 1 WHERE id = ?", (project_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def _row_to_project(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            saved = json.loads(d.pop("settings_json", "{}"))
+        except Exception:
+            saved = {}
+        d["settings"] = deep_merge_settings(saved)
+        return d
+
+    # ---------- Channels ----------
+
+    def list_channels(self, project_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM channels
+                WHERE project_id = ? AND archived = 0
+                ORDER BY pinned DESC, kind ASC, created_at ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def ensure_channel(
+        self,
+        project_id: str,
+        thread_id: str,
+        title: str | None = None,
+        kind: str = "group",
+        pinned: bool = False,
+    ) -> dict[str, Any]:
+        tid = thread_id.strip() or "room-main"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM channels WHERE project_id = ? AND thread_id = ?",
+                (project_id, tid),
+            ).fetchone()
+            if row:
+                if row["archived"]:
+                    self._conn.execute("UPDATE channels SET archived = 0 WHERE id = ?", (row["id"],))
+                    self._conn.commit()
+                return dict(row)
+            cid = "ch-" + uuid.uuid4().hex[:8]
+            self._conn.execute(
+                """
+                INSERT INTO channels (id, project_id, thread_id, title, kind, pinned, archived, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (cid, project_id, tid, (title or tid).strip(), kind, 1 if pinned else 0, utc_now()),
+            )
+            self._conn.commit()
+            new_row = self._conn.execute("SELECT * FROM channels WHERE id = ?", (cid,)).fetchone()
+            return dict(new_row)
+
+    def rename_channel(self, project_id: str, thread_id: str, title: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE channels SET title = ? WHERE project_id = ? AND thread_id = ?",
+                (title.strip(), project_id, thread_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def archive_channel(self, project_id: str, thread_id: str) -> bool:
+        if thread_id == "room-main":
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE channels SET archived = 1 WHERE project_id = ? AND thread_id = ?",
+                (project_id, thread_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Relay state ----------
+
+    def get_relay_counts(self, project_id: str) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT thread_id, hop_count FROM relay_state WHERE project_id = ?",
+                (project_id,),
+            ).fetchall()
+            return {r["thread_id"]: int(r["hop_count"]) for r in rows}
+
+    def get_relay_hop(self, project_id: str, thread_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT hop_count FROM relay_state WHERE project_id = ? AND thread_id = ?",
+                (project_id, thread_id),
+            ).fetchone()
+            return int(row["hop_count"]) if row else 0
+
+    def set_relay_hop(
+        self,
+        project_id: str,
+        thread_id: str,
+        hop_count: int,
+        pause_reason: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO relay_state (project_id, thread_id, hop_count, last_pause_reason, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, thread_id) DO UPDATE SET
+                    hop_count = excluded.hop_count,
+                    last_pause_reason = excluded.last_pause_reason,
+                    updated_at = excluded.updated_at
+                """,
+                (project_id, thread_id, hop_count, pause_reason, utc_now()),
+            )
+            self._conn.commit()
+
+    # ---------- Runs ----------
+
+    def insert_run(self, run: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, project_id, thread_id, agent, status, trigger_source,
+                    relay_hop, command_preview, prompt_summary, output_tail,
+                    full_log, final_reply, error, started_at, finished_at, duration_sec
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run["run_id"],
+                    run["project_id"],
+                    run["thread_id"],
+                    run["agent"],
+                    run["status"],
+                    run.get("trigger_source", "human"),
+                    int(run.get("relay_hop", 0)),
+                    run.get("command_preview", ""),
+                    run.get("prompt_summary", ""),
+                    run.get("output_tail", ""),
+                    run.get("full_log", ""),
+                    run.get("final_reply", ""),
+                    run.get("error"),
+                    run["started_at"],
+                    run.get("finished_at"),
+                    int(run.get("duration_sec", 0)),
+                ),
+            )
+            self._conn.commit()
+
+    def update_run(self, run_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        allowed = {
+            "status",
+            "command_preview",
+            "prompt_summary",
+            "output_tail",
+            "full_log",
+            "final_reply",
+            "error",
+            "finished_at",
+            "duration_sec",
+            "relay_hop",
+        }
+        cols = [k for k in fields.keys() if k in allowed]
+        if not cols:
+            return
+        set_clause = ", ".join(f"{c} = ?" for c in cols)
+        vals = [fields[c] for c in cols] + [run_id]
+        with self._lock:
+            self._conn.execute(f"UPDATE runs SET {set_clause} WHERE run_id = ?", vals)
+            self._conn.commit()
+
+    def list_recent_runs(self, project_id: str, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT run_id, project_id, thread_id, agent, status, trigger_source,
+                       relay_hop, command_preview, prompt_summary, output_tail,
+                       error, started_at, finished_at, duration_sec
+                FROM runs
+                WHERE project_id = ?
+                ORDER BY started_at DESC
+                LIMIT ?
+                """,
+                (project_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_run_detail(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            return dict(row) if row else None
