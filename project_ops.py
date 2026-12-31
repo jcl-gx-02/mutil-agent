@@ -223,6 +223,8 @@ def get_beads_ready(project: dict[str, Any]) -> list[dict[str, Any]]:
 def _inspect_single_worktree(name: str, path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"name": name, "path": str(path), "exists": False, "dirty_count": 0, "dirty_files": [], "recent_commits": []}
+    if not (path / ".git").exists():
+        return {"name": name, "path": str(path), "exists": True, "branch": "(非 Git 目录)", "dirty_count": 0, "dirty_files": [], "recent_commits": []}
     _, branch_out, _ = run_cmd_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], path, timeout=8)
     _, status_out, _ = run_cmd_capture(["git", "status", "--short"], path, timeout=8)
     _, log_out, _ = run_cmd_capture(["git", "log", "-n", "4", "--oneline"], path, timeout=8)
@@ -573,8 +575,13 @@ AGENTS_MD_TEMPLATE = """# `{name}` 三端智能体协作宪法（AGENTS.md）
 """
 
 
-def bootstrap_new_project(name: str, parent_dir: str, mail_client: Any) -> dict[str, Any]:
-    """Create a brand new 3-agent isolated project workspace in one click."""
+def bootstrap_new_project(
+    name: str,
+    parent_dir: str,
+    mail_client: Any,
+    lightweight: bool = False,
+) -> dict[str, Any]:
+    """Create a new multi-agent workspace (either full 3-worktree engineering or lightweight folder mode)."""
     clean_name = "".join(c for c in name.strip() if c.isalnum() or c in ("-", "_"))
     if not clean_name:
         raise ValueError("项目名称仅支持字母、数字、连字符或下划线")
@@ -582,8 +589,6 @@ def bootstrap_new_project(name: str, parent_dir: str, mail_client: Any) -> dict[
     parent = Path(parent_dir).resolve()
     parent.mkdir(parents=True, exist_ok=True)
     repo = parent / clean_name
-    wt_codex = parent / f"{clean_name}-codex"
-    wt_agy = parent / f"{clean_name}-antigravity"
 
     if repo.exists() and any(repo.iterdir()):
         raise ValueError(f"目标目录已存在且非空: {repo}（如为已有项目请改用「导入已有项目」）")
@@ -592,6 +597,31 @@ def bootstrap_new_project(name: str, parent_dir: str, mail_client: Any) -> dict[
     for d in ("docs", "data", "reports"):
         (repo / d).mkdir(exist_ok=True)
         (repo / d / ".gitkeep").write_text("", encoding="utf-8")
+
+    if lightweight:
+        # Lightweight mode for research / debate / writing / ad-hoc tasks: shared workspace, no forced 3 worktrees or Beads
+        (repo / "README.md").write_text(
+            f"# {clean_name}\n\n轻量多智能体协作空间（`docs/`、`data/`、`reports/` 共享读写）。\n",
+            encoding="utf-8",
+        )
+        mail_info = None
+        if mail_client and mail_client.check_health():
+            try:
+                mail_info = mail_client.ensure_project_and_agents(str(repo), repo_path=str(repo))
+            except Exception as e:
+                mail_info = {"warning": str(e)}
+        return {
+            "name": clean_name,
+            "repo_path": str(repo),
+            "worktree_codex": str(repo),
+            "worktree_antigravity": str(repo),
+            "project_key": str(repo),
+            "lightweight": True,
+            "mail_info": mail_info,
+        }
+
+    wt_codex = parent / f"{clean_name}-codex"
+    wt_agy = parent / f"{clean_name}-antigravity"
 
     # 1. git init
     rc, out, err = run_cmd_capture(["git", "init", "-b", "main"], repo)

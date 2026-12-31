@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from db import HubDB, HUB_ROOT
+from db import HubDB, HUB_ROOT, ROLE_PRESETS, build_roles_from_preset
 from mail_client import AgentMailClient, resolve_token
 from project_ops import (
     AGENTS_META,
@@ -277,8 +277,9 @@ class HubV3Handler(BaseHTTPRequestHandler):
         if path == "/api/meta":
             self._send_json(
                 {
-                    "version": "3.0.0",
+                    "version": "3.1.0",
                     "agents": AGENTS_META,
+                    "role_presets": ROLE_PRESETS,
                     "models": {
                         "workbuddy": load_codebuddy_models(),
                         "codex": load_codex_models(),
@@ -397,6 +398,7 @@ class HubV3Handler(BaseHTTPRequestHandler):
         if path == "/api/projects/import":
             repo_path = (body.get("repo_path") or "").strip()
             name = (body.get("name") or "").strip()
+            preset = (body.get("preset") or "software_dev").strip()
             ensure_mail = bool(body.get("ensure_mail", False))
             if not repo_path or not Path(repo_path).exists():
                 self._send_json({"error": "目标项目目录不存在"}, 400)
@@ -405,12 +407,16 @@ class HubV3Handler(BaseHTTPRequestHandler):
             wt_cx = (body.get("worktree_codex") or "").strip()
             wt_ag = (body.get("worktree_antigravity") or "").strip()
             det_cx, det_ag = detect_worktree_paths(str(repo))
+            # If sibling worktrees don't exist, default to shared repo_path (lightweight friendly)
+            final_cx = wt_cx or (det_cx if Path(det_cx).exists() else str(repo))
+            final_ag = wt_ag or (det_ag if Path(det_ag).exists() else str(repo))
             proj = DB.create_project(
                 name=name or repo.name,
                 repo_path=str(repo),
-                worktree_codex=wt_cx or det_cx,
-                worktree_antigravity=wt_ag or det_ag,
+                worktree_codex=final_cx,
+                worktree_antigravity=final_ag,
                 project_key=str(repo),
+                settings={"roles": build_roles_from_preset(preset)},
             )
             if ensure_mail and MAIL.check_health():
                 try:
@@ -423,17 +429,20 @@ class HubV3Handler(BaseHTTPRequestHandler):
         if path == "/api/projects/create":
             name = (body.get("name") or "").strip()
             parent_dir = (body.get("parent_dir") or str(Path.home() / "projects")).strip()
+            preset = (body.get("preset") or "software_dev").strip()
+            lightweight = bool(body.get("lightweight", False))
             if not name:
                 self._send_json({"error": "请填写项目名称"}, 400)
                 return
             try:
-                info = bootstrap_new_project(name, parent_dir, MAIL)
+                info = bootstrap_new_project(name, parent_dir, MAIL, lightweight=lightweight)
                 proj = DB.create_project(
                     name=info["name"],
                     repo_path=info["repo_path"],
                     worktree_codex=info["worktree_codex"],
                     worktree_antigravity=info["worktree_antigravity"],
                     project_key=info["project_key"],
+                    settings={"roles": build_roles_from_preset(preset)},
                 )
                 self._send_json({"ok": True, "project": proj, "bootstrap": info})
             except Exception as e:

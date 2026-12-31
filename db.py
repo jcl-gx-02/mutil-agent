@@ -18,6 +18,85 @@ HUB_ROOT = Path(__file__).resolve().parent
 DATA_DIR = HUB_ROOT / "data"
 DB_PATH = DATA_DIR / "hub.db"
 
+ROLE_PRESETS: dict[str, dict[str, Any]] = {
+    "software_dev": {
+        "label": "💻 软件工程研发（文档 / 编码 / 架构审查）",
+        "lightweight_default": False,
+        "workbuddy": {
+            "display_name": "产品 / 文档",
+            "prompt": "你负责需求拆解、PRD/设计文档、数据整理与进度汇报；仅允许写入 docs/、data/、reports/ 目录，严禁修改业务源码或推送 main，严格遵守项目根目录 AGENTS.md。",
+        },
+        "codex": {
+            "display_name": "编码 / 单测",
+            "prompt": "你负责独立分支编码、补齐单元测试与本地验证；严格遵守项目根目录 AGENTS.md，严禁直推 main。",
+        },
+        "antigravity": {
+            "display_name": "架构 / 审查",
+            "prompt": "你负责系统架构设计、Beads (bd) 任务拆解编排、跨模块联调与独立 Code Review；严格遵守项目根目录 AGENTS.md，严禁直推 main。",
+        },
+    },
+    "expert_debate": {
+        "label": "🧠 多模型专家会诊 / 方案辩论",
+        "lightweight_default": True,
+        "workbuddy": {
+            "display_name": "主方案专家 (A)",
+            "prompt": "你是主方案专家：针对问题提出结构化、可落地的核心方案，清晰列出关键假设、预期收益与实施路径；完成后交给红队质疑专家审视。",
+        },
+        "codex": {
+            "display_name": "红队质疑专家 (B)",
+            "prompt": "你是红队质疑专家：从技术可行性、边界风险、隐性成本与反例角度严格挑刺，指出核心薄弱点并给出更优替代方案；完成后交给综合裁决专家收敛。",
+        },
+        "antigravity": {
+            "display_name": "综合裁决专家 (C)",
+            "prompt": "你是综合裁决专家：客观权衡各方论据，去伪存真，输出最终推荐方案、风险缓解清单与优先级行动项；若已充分收敛请以 NEXT_HANDOFF: NONE 收口。",
+        },
+    },
+    "research_report": {
+        "label": "📊 深度调研与报告团队",
+        "lightweight_default": True,
+        "workbuddy": {
+            "display_name": "资料与数据整理",
+            "prompt": "你负责背景资料梳理、数据采集整理与结构化素材沉淀（可输出至 data/ 或 docs/），确保信息来源清晰可追溯。",
+        },
+        "codex": {
+            "display_name": "定量分析与验算",
+            "prompt": "你负责脚本分析、数据清洗验算、对比维度构建与深层因果剖析，产出可复现的分析结论。",
+        },
+        "antigravity": {
+            "display_name": "主编与事实核查",
+            "prompt": "你负责整体报告框架统筹、交叉核验论据与口径一致性，将最终可读报告整理落盘至 reports/ 并做简洁汇报。",
+        },
+    },
+    "free_collab": {
+        "label": "🕊️ 自由协作（无固定角色限制）",
+        "lightweight_default": True,
+        "workbuddy": {
+            "display_name": "智能体 A",
+            "prompt": "你是自由协作团队成员，无预设岗位或目录限制；请直接依据当前指令与上下文高效完成分配给你的工作。",
+        },
+        "codex": {
+            "display_name": "智能体 B",
+            "prompt": "你是自由协作团队成员，无预设岗位或目录限制；请直接依据当前指令与上下文高效完成分配给你的工作。",
+        },
+        "antigravity": {
+            "display_name": "智能体 C",
+            "prompt": "你是自由协作团队成员，无预设岗位或目录限制；请直接依据当前指令与上下文高效完成分配给你的工作。",
+        },
+    },
+}
+
+
+def build_roles_from_preset(preset_id: str) -> dict[str, Any]:
+    pid = preset_id if preset_id in ROLE_PRESETS else "software_dev"
+    p = ROLE_PRESETS[pid]
+    return {
+        "preset": pid,
+        "workbuddy": dict(p["workbuddy"]),
+        "codex": dict(p["codex"]),
+        "antigravity": dict(p["antigravity"]),
+    }
+
+
 DEFAULT_PROJECT_SETTINGS: dict[str, Any] = {
     "workbuddy": {
         "auto_dispatch": True,
@@ -44,6 +123,7 @@ DEFAULT_PROJECT_SETTINGS: dict[str, Any] = {
         "idle_timeout_min": 15,
         "max_timeout_min": 60,
     },
+    "roles": build_roles_from_preset("software_dev"),
 }
 
 
@@ -56,7 +136,11 @@ def deep_merge_settings(saved: dict[str, Any] | None) -> dict[str, Any]:
     if isinstance(saved, dict):
         for k, v in saved.items():
             if k in merged and isinstance(v, dict):
-                merged[k].update(v)
+                for sk, sv in v.items():
+                    if isinstance(sv, dict) and isinstance(merged[k].get(sk), dict):
+                        merged[k][sk].update(sv)
+                    else:
+                        merged[k][sk] = sv
     return merged
 
 
@@ -228,7 +312,11 @@ class HubDB:
             current = deep_merge_settings(proj["settings"])
             for k, v in patch.items():
                 if k in current and isinstance(v, dict):
-                    current[k].update(v)
+                    for sk, sv in v.items():
+                        if isinstance(sv, dict) and isinstance(current[k].get(sk), dict):
+                            current[k][sk].update(sv)
+                        else:
+                            current[k][sk] = sv
             self._conn.execute(
                 "UPDATE projects SET settings_json = ? WHERE id = ?",
                 (json.dumps(current, ensure_ascii=False), project_id),

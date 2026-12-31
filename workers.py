@@ -316,26 +316,29 @@ class WorkerManager:
         return stopped_ids
 
     def _build_live_snapshot(self, project: dict[str, Any], agent_name: str) -> str:
-        """Build a compact ~300-char live state snapshot to eliminate cold-start exploration calls."""
-        issues, _ = get_beads_issues(project, max_age_sec=5.0)
-        ready = get_beads_ready(project)
-        in_prog = [i for i in issues if i.get("status") == "in_progress"]
-        closed_cnt = sum(1 for i in issues if i.get("status") == "closed")
+        """Build a compact live state snapshot (auto-adapts to Beads/Git vs lightweight folders)."""
+        lines: list[str] = []
+        issues, beads_err = get_beads_issues(project, max_age_sec=5.0)
+        if not beads_err:
+            ready = get_beads_ready(project)
+            in_prog = [i for i in issues if i.get("status") == "in_progress"]
+            closed_cnt = sum(1 for i in issues if i.get("status") == "closed")
+            lines.append(f"- Beads 任务总览：已完成 {closed_cnt}/{len(issues)}")
+            if in_prog:
+                lines.append("- 进行中：" + "；".join(f"{i['id']}({i.get('assignee','?')}) {i.get('title','')[:34]}" for i in in_prog[:5]))
+            if ready:
+                lines.append("- 无阻塞可开工：" + "；".join(f"{i['id']}({i.get('assignee','?')}) {i.get('title','')[:34]}" for i in ready[:5]))
 
         wt_key = "codex" if agent_name == "codex-dev" else ("antigravity" if agent_name == "antigravity-arch" else "main")
         wts = get_project_worktrees(project, max_age_sec=5.0)
         my_wt = next((w for w in wts if w["name"] == wt_key), None)
-
-        lines = [f"- Beads 总览：已完成 {closed_cnt}/{len(issues)}"]
-        if in_prog:
-            lines.append("- 进行中：" + "；".join(f"{i['id']}({i.get('assignee','?')}) {i.get('title','')[:34]}" for i in in_prog[:5]))
-        if ready:
-            lines.append("- 无阻塞可开工：" + "；".join(f"{i['id']}({i.get('assignee','?')}) {i.get('title','')[:34]}" for i in ready[:5]))
-        if my_wt and my_wt.get("exists"):
+        if my_wt and my_wt.get("exists") and my_wt.get("branch") != "(非 Git 目录)":
             dirty = my_wt.get("dirty_files") or []
             dirty_str = ", ".join(dirty[:8]) + (" ..." if len(dirty) > 8 else "") if dirty else "干净"
             last_commit = (my_wt.get("recent_commits") or ["(无)"])[0]
             lines.append(f"- 本端工作区 ({my_wt.get('branch')})：最新提交 `{last_commit}`；未提交改动：{dirty_str}")
+        elif not lines:
+            lines.append(f"- 共享协作目录：`{project['repo_path']}`（轻量协作模式）")
         return "\n".join(lines)
 
     def _build_prompt(
@@ -360,33 +363,41 @@ class WorkerManager:
         wt_cx = project["worktree_codex"]
         wt_ag = project["worktree_antigravity"]
         pkey = project["project_key"]
+        is_isolated_wt = (Path(wt_cx).resolve() != Path(repo).resolve()) or (Path(wt_ag).resolve() != Path(repo).resolve())
 
-        if agent_name == "workbuddy-pm":
-            role_note = (
-                f"你是 `workbuddy-pm`（由 CodeBuddy CLI 驱动），当前项目为 `{project['name']}`，主仓库 `{repo}`。"
-                "你负责需求拆解、PRD/设计文档、数据整理与进度汇报，**只允许写入 `docs/`、`data/`、`reports/` 三个目录**，"
-                "严禁修改任何业务源码或推送 `main`，遵守根目录 AGENTS.md。"
-            )
-        elif agent_name == "codex-dev":
-            role_note = (
-                f"你是 `codex-dev`，当前项目为 `{project['name']}`，工作目录是独立 worktree `{wt_cx}`（分支 `agent/codex`），"
-                "负责独立分支编码与单测。严禁直推 main，遵守根目录 AGENTS.md。"
-            )
-        else:
-            role_note = (
-                f"你是 `antigravity-arch`，当前项目为 `{project['name']}`，工作目录是独立 worktree `{wt_ag}`（分支 `agent/antigravity`），"
-                "负责架构设计、任务拆解入 `bd`、跨模块联调与 Code Review。严禁直推 main，遵守根目录 AGENTS.md。"
-            )
+        roles_cfg = project.get("settings", {}).get("roles", {})
+        slot_key = "workbuddy" if agent_name == "workbuddy-pm" else ("codex" if agent_name == "codex-dev" else "antigravity")
+        my_role = roles_cfg.get(slot_key, {}) if isinstance(roles_cfg, dict) else {}
+        display_name = str(my_role.get("display_name") or AGENTS_META[agent_name]["label"]).strip()
+        custom_role_prompt = str(my_role.get("prompt") or "").strip()
+
+        my_cwd = repo if agent_name == "workbuddy-pm" else (wt_cx if agent_name == "codex-dev" else wt_ag)
+
+        # Build teammate directory so agents know each other's configured roles in this project
+        team_lines = []
+        for aid, sk in (("workbuddy-pm", "workbuddy"), ("codex-dev", "codex"), ("antigravity-arch", "antigravity")):
+            rc = roles_cfg.get(sk, {}) if isinstance(roles_cfg, dict) else {}
+            rname = rc.get("display_name") or AGENTS_META[aid]["label"]
+            team_lines.append(f"`@{aid}`({rname})")
+        team_str = " / ".join(team_lines)
+
+        lease_rule = (
+            "2. **物理隔离免冗余租约**：你在自己专属 Worktree 内编辑私有文件无需反复申请/释放 `file_reservation_paths`；仅操作共享外部资源（如远端主机 GPU 或跨端共享文件）时才需加锁。\n"
+            if is_isolated_wt
+            else "2. **共享目录防冲突**：当前为轻量共享工作目录，若需改写同一共享文档请先确认上下文或使用 `file_reservation_paths` 避免覆盖。\n"
+        )
 
         return (
-            f"{role_note}\n"
-            f"统一的 Agent Mail `project_key` 为 `{pkey}`，当前群聊线程 `thread_id` 为 `{thread_id}`。\n"
-            f"【v3 高效协作约束（请严格遵守以减少冗余耗时）】：\n"
-            f"1. **禁止重复双写邮件**：你的最终输出会由总控台自动同步发回当前群聊线程并存档，**本轮不要再单独调用 `mcp_agent_mail.send_message` 重复发一份相同内容**（也不必重复发 `fetch_inbox` 拉取下方已提供的消息）。\n"
-            f"2. **物理隔离免冗余租约**：你在自己专属 Worktree/目录内编辑私有文件无需反复申请/释放 `file_reservation_paths`；仅操作**共享外部资源**（如远端主机 GPU/训练进程，或跨端共享文件）时才需加锁。\n"
-            f"3. **精简群聊摘要**：群聊回复保持精炼结构化（结论、核心指标、分支/Commit、验证结果与下一步分工），冗长数据明细或全量指纹请落盘到 `docs/`、`reports/` 或 `handoffs/` 并在回复中给相对路径。\n"
-            f"4. **自动接力协议**：完成后若需自动唤醒下一位智能体，请在回复**最后单独一行**写 `NEXT_HANDOFF: @codex-dev`（或 `@workbuddy-pm` / `@antigravity-arch`，不可写自己）；若需人类拍板或已全部收口，最后一行写 `NEXT_HANDOFF: NONE`（受阻写 `[NEEDS-HUMAN]` + `NEXT_HANDOFF: NONE`）。\n\n"
-            f"=== 当前实时状态快照（已由总控台预拉取，无需重复盘点） ===\n{snapshot_block}\n\n"
+            f"你的智能体标识为 `{agent_name}`，在项目 `{project['name']}` 中担任角色：**{display_name}**。\n"
+            f"工作目录：`{my_cwd}` | Agent Mail `project_key`：`{pkey}` | 当前频道：`{thread_id}`\n"
+            f"本项目协作团队成员：{team_str}\n\n"
+            f"【本项目专属角色职责】：\n{custom_role_prompt or '请直接依据本次指令高效完成工作。'}\n\n"
+            f"【通用高效协作协议（平台层基础约定）】：\n"
+            f"1. **禁止重复双写邮件**：你的最终输出会由总控台自动同步发回当前频道并存档，**本轮不要再单独调用 `mcp_agent_mail.send_message` 重复发同样内容**。\n"
+            f"{lease_rule}"
+            f"3. **精简群聊摘要**：群聊回复保持精炼结构化，冗长明细或完整报告请落盘到项目 `docs/`、`reports/`、`data/` 或 `handoffs/` 并在回复中给相对路径。\n"
+            f"4. **自动接力协议**：完成后若需自动唤醒下一位成员，请在回复**最后单独一行**写 `NEXT_HANDOFF: @codex-dev`（可写 `@workbuddy-pm` / `@codex-dev` / `@antigravity-arch`，不可写自己）；若需人类确认或已收口，最后一行写 `NEXT_HANDOFF: NONE`（受阻写 `[NEEDS-HUMAN]` + `NEXT_HANDOFF: NONE`）。\n\n"
+            f"=== 当前项目状态快照 ===\n{snapshot_block}\n\n"
             f"=== 最近群聊上下文（thread: {thread_id}） ===\n{history_block}\n\n"
             f"=== 本次任务指令 ===\n{instruction}\n"
         )

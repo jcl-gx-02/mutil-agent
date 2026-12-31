@@ -40,10 +40,14 @@ function formatTime(iso) {
 }
 
 function senderMeta(name) {
+  const roles = (state && state.project && state.project.settings && state.project.settings.roles) || {};
+  const wbR = roles.workbuddy && roles.workbuddy.display_name ? ` · ${roles.workbuddy.display_name}` : "";
+  const cxR = roles.codex && roles.codex.display_name ? ` · ${roles.codex.display_name}` : "";
+  const agR = roles.antigravity && roles.antigravity.display_name ? ` · ${roles.antigravity.display_name}` : "";
   if (name === "project-owner") return { label: "你 (Owner)", cls: "ow", msgCls: "from-owner" };
-  if (name === "workbuddy-pm") return { label: "WorkBuddy / CodeBuddy", cls: "wb", msgCls: "from-workbuddy" };
-  if (name === "codex-dev") return { label: "Codex", cls: "cx", msgCls: "from-codex" };
-  if (name === "antigravity-arch") return { label: "Antigravity", cls: "ag", msgCls: "from-antigravity" };
+  if (name === "workbuddy-pm") return { label: `WorkBuddy${wbR}`, cls: "wb", msgCls: "from-workbuddy" };
+  if (name === "codex-dev") return { label: `Codex${cxR}`, cls: "cx", msgCls: "from-codex" };
+  if (name === "antigravity-arch") return { label: `Antigravity${agR}`, cls: "ag", msgCls: "from-antigravity" };
   return { label: name || "unknown", cls: "", msgCls: "" };
 }
 
@@ -218,6 +222,14 @@ async function loadMeta(selectProjId = null) {
   document.getElementById("cxModel").innerHTML = meta.models.codex.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
   document.getElementById("agModel").innerHTML = meta.models.antigravity.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
 
+  const presets = meta.role_presets || {};
+  const presetOpts = Object.entries(presets).map(([id, p]) => `<option value="${escapeHtml(id)}">${escapeHtml(p.label || id)}</option>`).join("");
+  ["rolePresetSelect", "impPreset", "crtPreset"].forEach(selId => {
+    const el = document.getElementById(selId);
+    if (el) el.innerHTML = presetOpts;
+  });
+  onCreatePresetChange();
+
   document.getElementById("wbCliHint").textContent = meta.cli_available.codebuddy
     ? "✅ codebuddy CLI 已就绪"
     : "ℹ️ 未检出 codebuddy CLI（使用桌面端 MCP）";
@@ -320,6 +332,45 @@ function applySettingsToUI(s) {
     document.getElementById("relayMaxHops").value = String(s.relay.max_hops || 5);
     document.getElementById("relayIdleMin").value = String(s.relay.idle_timeout_min || 15);
     document.getElementById("relayMaxMin").value = String(s.relay.max_timeout_min || 60);
+  }
+  if (s.roles) {
+    const activeEl = document.activeElement;
+    if (s.roles.preset) document.getElementById("rolePresetSelect").value = s.roles.preset;
+    const setIfNotFocused = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && el !== activeEl) el.value = val || "";
+    };
+    setIfNotFocused("wbRoleName", s.roles.workbuddy && s.roles.workbuddy.display_name);
+    setIfNotFocused("wbRolePrompt", s.roles.workbuddy && s.roles.workbuddy.prompt);
+    setIfNotFocused("cxRoleName", s.roles.codex && s.roles.codex.display_name);
+    setIfNotFocused("cxRolePrompt", s.roles.codex && s.roles.codex.prompt);
+    setIfNotFocused("agRoleName", s.roles.antigravity && s.roles.antigravity.display_name);
+    setIfNotFocused("agRolePrompt", s.roles.antigravity && s.roles.antigravity.prompt);
+
+    document.getElementById("chipLabelWb").textContent = "WorkBuddy" + (s.roles.workbuddy && s.roles.workbuddy.display_name ? ` · ${s.roles.workbuddy.display_name}` : "");
+    document.getElementById("chipLabelCx").textContent = "Codex" + (s.roles.codex && s.roles.codex.display_name ? ` · ${s.roles.codex.display_name}` : "");
+    document.getElementById("chipLabelAg").textContent = "Antigravity" + (s.roles.antigravity && s.roles.antigravity.display_name ? ` · ${s.roles.antigravity.display_name}` : "");
+  }
+}
+
+function applyRolePreset() {
+  const pid = document.getElementById("rolePresetSelect").value;
+  const p = meta && meta.role_presets && meta.role_presets[pid];
+  if (!p) return;
+  document.getElementById("wbRoleName").value = p.workbuddy.display_name || "";
+  document.getElementById("wbRolePrompt").value = p.workbuddy.prompt || "";
+  document.getElementById("cxRoleName").value = p.codex.display_name || "";
+  document.getElementById("cxRolePrompt").value = p.codex.prompt || "";
+  document.getElementById("agRoleName").value = p.antigravity.display_name || "";
+  document.getElementById("agRolePrompt").value = p.antigravity.prompt || "";
+  saveProjectConfig();
+}
+
+function onCreatePresetChange() {
+  const pid = document.getElementById("crtPreset").value;
+  const p = meta && meta.role_presets && meta.role_presets[pid];
+  if (p) {
+    document.getElementById("crtLightweight").checked = !!p.lightweight_default;
   }
 }
 
@@ -681,6 +732,21 @@ async function saveProjectConfig() {
       idle_timeout_min: parseInt(document.getElementById("relayIdleMin").value, 10) || 15,
       max_timeout_min: parseInt(document.getElementById("relayMaxMin").value, 10) || 60,
     },
+    roles: {
+      preset: document.getElementById("rolePresetSelect").value || "software_dev",
+      workbuddy: {
+        display_name: document.getElementById("wbRoleName").value.trim(),
+        prompt: document.getElementById("wbRolePrompt").value.trim(),
+      },
+      codex: {
+        display_name: document.getElementById("cxRoleName").value.trim(),
+        prompt: document.getElementById("cxRolePrompt").value.trim(),
+      },
+      antigravity: {
+        display_name: document.getElementById("agRoleName").value.trim(),
+        prompt: document.getElementById("agRolePrompt").value.trim(),
+      },
+    },
   };
   const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/config`, {
     method: "POST",
@@ -968,12 +1034,13 @@ function switchPmTab(tab) {
 async function submitImportProject() {
   const repo_path = document.getElementById("impRepoPath").value.trim();
   const name = document.getElementById("impName").value.trim();
+  const preset = document.getElementById("impPreset").value || "software_dev";
   const ensure_mail = document.getElementById("impEnsureMail").checked;
   if (!repo_path) { showToast("请填写本地项目路径"); return; }
   const r = await fetch("/api/projects/import", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ repo_path, name, ensure_mail }),
+    body: JSON.stringify({ repo_path, name, preset, ensure_mail }),
   });
   const d = await r.json();
   if (!d.ok) { showToast("❌ " + (d.error || "")); return; }
@@ -985,6 +1052,8 @@ async function submitImportProject() {
 async function submitCreateProject() {
   const name = document.getElementById("crtName").value.trim();
   const parent_dir = document.getElementById("crtParent").value.trim();
+  const preset = document.getElementById("crtPreset").value || "software_dev";
+  const lightweight = document.getElementById("crtLightweight").checked;
   if (!name) { showToast("请填写项目名称"); return; }
   const btn = document.getElementById("crtSubmitBtn");
   btn.disabled = true;
@@ -993,12 +1062,12 @@ async function submitCreateProject() {
     const r = await fetch("/api/projects/create", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, parent_dir }),
+      body: JSON.stringify({ name, parent_dir, preset, lightweight }),
     });
     const d = await r.json();
     if (!d.ok) { showToast("❌ " + (d.error || "")); return; }
     closeProjectModal();
-    showToast(`🎉 已新建三端隔离项目 ${d.project.name}`);
+    showToast(`🎉 已新建项目 ${d.project.name}`);
     await loadMeta(d.project.id);
   } finally {
     btn.disabled = false;
