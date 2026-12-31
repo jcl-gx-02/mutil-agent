@@ -329,6 +329,8 @@ function applySettingsToUI(s) {
   }
   if (s.relay) {
     document.getElementById("relayEnabled").checked = !!s.relay.enabled;
+    document.getElementById("relaySessionReuse").checked = s.relay.session_reuse !== false;
+    document.getElementById("relayFanIn").checked = s.relay.fan_in_barrier !== false;
     document.getElementById("relayMaxHops").value = String(s.relay.max_hops || 5);
     document.getElementById("relayIdleMin").value = String(s.relay.idle_timeout_min || 15);
     document.getElementById("relayMaxMin").value = String(s.relay.max_timeout_min || 60);
@@ -394,6 +396,15 @@ function renderAll() {
   const rPill = document.getElementById("relayCounterPill");
   rPill.textContent = `接力: ${hops}/${maxHops}`;
   rPill.className = "pill " + (hops >= maxHops ? "err" : (relayCfg.enabled ? "ok" : ""));
+
+  const sessList = state.sessions || [];
+  const rsBtn = document.getElementById("resetSessionBtn");
+  if (rsBtn) {
+    rsBtn.textContent = `🧹 重置会话 (${sessList.length})`;
+    rsBtn.title = sessList.length
+      ? "当前已复用会话：" + sessList.map(x => `${x.agent}(第${x.turn_count}轮)`).join("、") + "；点击清空"
+      : "本频道暂无缓存会话";
+  }
 
   // Left Sidebar: Group Channels vs Collapsible Task Threads
   const groups = (state.channels && state.channels.groups) || [];
@@ -502,7 +513,7 @@ function renderAll() {
     banner.innerHTML = activeHere.map(r => `
       <div style="display:flex; flex-direction:column; gap:4px;">
         <div class="active-item">
-          <span>${r.status === "running" ? "▶" : "⏳"} <strong>${escapeHtml(r.agent)}</strong>（${r.status === "running" ? `运行 ${r.elapsed_sec}s · 静默 ${r.idle_sec}s` : "排队等待"}）<span class="mono">${escapeHtml(r.command_preview || "")}</span></span>
+          <span>${r.status === "running" ? "▶" : "⏳"} <strong>${escapeHtml(r.agent)}</strong>${r.resumed ? ' <span class="badge" style="color:#a5b4fc; border-color:rgba(99,102,241,.5);">续聊</span>' : ""}（${r.status === "running" ? `运行 ${r.elapsed_sec}s · 静默 ${r.idle_sec}s` : "排队等待"}）<span class="mono">${escapeHtml(r.command_preview || "")}</span></span>
           <span style="display:flex; gap:5px;">
             <button class="small" onclick="openLogModal('${escapeHtml(r.run_id)}')">📜 实时日志</button>
             <button class="danger small" onclick="cancelRun('${escapeHtml(r.run_id)}')">${r.status === "queued" ? "移出队列" : "停止"}</button>
@@ -728,6 +739,8 @@ async function saveProjectConfig() {
     },
     relay: {
       enabled: document.getElementById("relayEnabled").checked,
+      session_reuse: document.getElementById("relaySessionReuse").checked,
+      fan_in_barrier: document.getElementById("relayFanIn").checked,
       max_hops: parseInt(document.getElementById("relayMaxHops").value, 10) || 5,
       idle_timeout_min: parseInt(document.getElementById("relayIdleMin").value, 10) || 15,
       max_timeout_min: parseInt(document.getElementById("relayMaxMin").value, 10) || 60,
@@ -783,6 +796,18 @@ async function createChannelPrompt() {
     body: JSON.stringify({ thread_id: tid, title: name.trim(), kind: "group" }),
   });
   selectThread(tid);
+}
+
+async function resetThreadSessions() {
+  if (!currentProjectId) return;
+  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/sessions/reset`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ thread_id: currentThread }),
+  });
+  const d = await r.json();
+  showToast(d.ok ? `🧹 已重置 #${currentThread} 的 ${d.cleared} 个智能体会话` : "❌ 重置失败");
+  refreshState(false);
 }
 
 async function cancelRun(runId) {
@@ -1129,7 +1154,7 @@ document.getElementById("docSearchInput").addEventListener("input", () => render
 document.getElementById("chatInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChat(); }
 });
-["wbAuto","wbModel","wbPerm","cxAuto","cxModel","cxEffort","cxSandbox","cxApprove","agAuto","agModel","agEffort","agMode","agSandbox","relayEnabled","relayMaxHops","relayIdleMin","relayMaxMin"].forEach(id => {
+["wbAuto","wbModel","wbPerm","cxAuto","cxModel","cxEffort","cxSandbox","cxApprove","agAuto","agModel","agEffort","agMode","agSandbox","relayEnabled","relaySessionReuse","relayFanIn","relayMaxHops","relayIdleMin","relayMaxMin"].forEach(id => {
   document.getElementById(id).addEventListener("change", saveProjectConfig);
 });
 

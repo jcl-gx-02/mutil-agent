@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Agent Hub v3.1 — 多项目多智能体协作平台</title>
+  <title>Agent Hub v3.2 — 多项目多智能体协作平台</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
     <div class="brand-group">
       <span class="brand-dot"></span>
       <span class="brand-title">Agent Hub</span>
-      <span class="badge">v3.1</span>
+      <span class="badge">v3.2</span>
       <select id="projectSelect" class="proj-select" title="切换项目"></select>
       <button class="small primary" onclick="openProjectModal()">+ 项目</button>
     </div>
@@ -23,6 +23,12 @@
       <span id="healthSse" class="pill">实时流</span>
       <label class="pill" style="cursor:pointer; color:#e7edf8; border-color:rgba(99,102,241,.45);">
         <input type="checkbox" id="relayEnabled" /> 🔁 自动接力
+      </label>
+      <label class="pill" style="cursor:pointer; color:#e7edf8;" title="同频道连续轮次复用 CLI 会话上下文，显著提速并节省 Token">
+        <input type="checkbox" id="relaySessionReuse" /> 🧠 会话复用
+      </label>
+      <label class="pill" style="cursor:pointer; color:#e7edf8;" title="并行派发多端时，等所有成员完工再统一交接下游">
+        <input type="checkbox" id="relayFanIn" /> 🔀 并行汇聚
       </label>
       <select id="relayMaxHops" title="单线程最大自动接力轮次" style="font-size:11.5px; padding:3px 6px;">
         <option value="2">上限 2 轮</option>
@@ -174,7 +180,8 @@
           <span id="currentThreadCount" class="badge">0</span>
         </div>
         <div style="display:flex; gap:6px; align-items:center;">
-          <input type="text" id="msgSearchInput" placeholder="🔍 过滤消息..." style="width:155px; padding:3px 7px; font-size:12px;" />
+          <button id="resetSessionBtn" class="small" onclick="resetThreadSessions()" title="清除本频道已缓存的 CLI 会话，下次唤醒将冷启动全新上下文">🧹 重置会话 (0)</button>
+          <input type="text" id="msgSearchInput" placeholder="🔍 过滤消息..." style="width:145px; padding:3px 7px; font-size:12px;" />
           <button class="small" onclick="refreshState(true)">🔄</button>
         </div>
       </div>

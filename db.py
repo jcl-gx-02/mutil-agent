@@ -122,6 +122,8 @@ DEFAULT_PROJECT_SETTINGS: dict[str, Any] = {
         "max_hops": 5,
         "idle_timeout_min": 15,
         "max_timeout_min": 60,
+        "session_reuse": True,
+        "fan_in_barrier": True,
     },
     "roles": build_roles_from_preset("software_dev"),
 }
@@ -216,6 +218,18 @@ class HubDB:
                     last_pause_reason TEXT,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY(project_id, thread_id),
+                    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_sessions (
+                    project_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    turn_count INTEGER NOT NULL DEFAULT 1,
+                    last_msg_id INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(project_id, thread_id, agent),
                     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
                 );
                 """
@@ -520,3 +534,59 @@ class HubDB:
         with self._lock:
             row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return dict(row) if row else None
+
+    # ---------- Agent Sessions (v3.2 Session Reuse) ----------
+
+    def get_session(self, project_id: str, thread_id: str, agent: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agent_sessions WHERE project_id = ? AND thread_id = ? AND agent = ?",
+                (project_id, thread_id, agent),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_thread_sessions(self, project_id: str, thread_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM agent_sessions WHERE project_id = ? AND thread_id = ?",
+                (project_id, thread_id),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_session(
+        self,
+        project_id: str,
+        thread_id: str,
+        agent: str,
+        session_id: str,
+        last_msg_id: int = 0,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agent_sessions (project_id, thread_id, agent, session_id, turn_count, last_msg_id, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(project_id, thread_id, agent) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    turn_count = agent_sessions.turn_count + 1,
+                    last_msg_id = CASE WHEN excluded.last_msg_id > 0 THEN excluded.last_msg_id ELSE agent_sessions.last_msg_id END,
+                    updated_at = excluded.updated_at
+                """,
+                (project_id, thread_id, agent, session_id, int(last_msg_id or 0), utc_now()),
+            )
+            self._conn.commit()
+
+    def clear_session(self, project_id: str, thread_id: str, agent: str | None = None) -> int:
+        with self._lock:
+            if agent:
+                cur = self._conn.execute(
+                    "DELETE FROM agent_sessions WHERE project_id = ? AND thread_id = ? AND agent = ?",
+                    (project_id, thread_id, agent),
+                )
+            else:
+                cur = self._conn.execute(
+                    "DELETE FROM agent_sessions WHERE project_id = ? AND thread_id = ?",
+                    (project_id, thread_id),
+                )
+            self._conn.commit()
+            return cur.rowcount

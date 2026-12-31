@@ -277,7 +277,7 @@ class HubV3Handler(BaseHTTPRequestHandler):
         if path == "/api/meta":
             self._send_json(
                 {
-                    "version": "3.1.0",
+                    "version": "3.2.0",
                     "agents": AGENTS_META,
                     "role_presets": ROLE_PRESETS,
                     "models": {
@@ -364,6 +364,7 @@ class HubV3Handler(BaseHTTPRequestHandler):
                         "active_runs": WORKERS.get_active_runs(pid),
                         "recent_runs": DB.list_recent_runs(pid, limit=30),
                         "relay_counts": DB.get_relay_counts(pid),
+                        "sessions": DB.list_thread_sessions(pid, thread_filter or "room-main"),
                     }
                 )
                 return
@@ -502,6 +503,14 @@ class HubV3Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "killed": killed, "relay_disabled": True})
                 return
 
+            if sub == "sessions" and len(parts) == 5 and parts[4] == "reset":
+                tid = (body.get("thread_id") or "room-main").strip() or "room-main"
+                agent = (body.get("agent") or "").strip() or None
+                cleared = DB.clear_session(pid, tid, agent=agent)
+                EVENTS.publish(pid, {"type": "sessions_updated", "thread_id": tid})
+                self._send_json({"ok": True, "cleared": cleared, "thread_id": tid, "agent": agent})
+                return
+
             if sub == "suggest-resume":
                 tid = (body.get("thread_id") or "room-main").strip() or "room-main"
                 use_ai = bool(body.get("use_ai", False))
@@ -556,14 +565,15 @@ class HubV3Handler(BaseHTTPRequestHandler):
                     self._send_json({"error": f"写入 Agent Mail 失败: {e}"}, 502)
                     return
 
-                settings = proj["settings"]
-                dispatched: list[dict[str, Any]] = []
-                if "workbuddy-pm" in targets and settings["workbuddy"].get("auto_dispatch", True) and resolve_executable("codebuddy"):
-                    dispatched.append({"agent": "workbuddy-pm", **WORKERS.enqueue(proj, "workbuddy-pm", tid, text, targets, trigger_source="human")})
-                if "codex-dev" in targets and settings["codex"].get("auto_dispatch", True):
-                    dispatched.append({"agent": "codex-dev", **WORKERS.enqueue(proj, "codex-dev", tid, text, targets, trigger_source="human")})
-                if "antigravity-arch" in targets and settings["antigravity"].get("auto_dispatch", True):
-                    dispatched.append({"agent": "antigravity-arch", **WORKERS.enqueue(proj, "antigravity-arch", tid, text, targets, trigger_source="human")})
+                dispatched = WORKERS.enqueue_batch(
+                    proj,
+                    targets,
+                    tid,
+                    text,
+                    targets,
+                    trigger_source="human",
+                    relay_hop=0,
+                )
 
                 EVENTS.publish(pid, {"type": "message_added", "thread_id": tid, "from": "project-owner"})
                 self._send_json({"ok": True, "thread_id": tid, "targets": targets, "dispatched": dispatched})
