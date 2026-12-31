@@ -153,11 +153,11 @@ function renderMarkdown(md) {
         bodyRows.push(parseRow(lines[i]));
         i++;
       }
-      let tbl = "<table><thead><tr>" + headers.map(h => `<th>${formatInline(h)}</th>`).join("") + "</tr></thead><tbody>";
+      let tbl = '<div class="table-wrap"><table><thead><tr>' + headers.map(h => `<th>${formatInline(h)}</th>`).join("") + "</tr></thead><tbody>";
       for (const row of bodyRows) {
         tbl += "<tr>" + headers.map((_, idx) => `<td>${formatInline(row[idx] || "")}</td>`).join("") + "</tr>";
       }
-      tbl += "</tbody></table>";
+      tbl += "</tbody></table></div>";
       out.push(tbl);
       continue;
     }

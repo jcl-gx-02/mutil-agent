@@ -61,11 +61,13 @@ def kill_process_tree(proc: subprocess.Popen[str]) -> None:
 
 
 def parse_relay_targets(reply_text: str, sender_name: str) -> list[str]:
-    """Extract next-hop agent targets strictly from explicit handoff markers."""
+    """Extract next-hop agent targets strictly from explicit handoff markers.
+    Only halts on an explicit bracketed [NEEDS-HUMAN] signal (not prose mentioning `needs-human` rules).
+    """
     if not reply_text:
         return []
-    upper = reply_text.upper()
-    if "[NEEDS-HUMAN]" in upper or "NEEDS-HUMAN" in upper:
+    # Match an actual bracketed [NEEDS-HUMAN] halt signal (not bare `needs-human` inside rule descriptions)
+    if re.search(r"(?i)(?:^|\s)\*{0,2}\[NEEDS-HUMAN\]\*{0,2}(?:\s|$|[:：])", reply_text):
         return []
 
     def _extract_mentions(segment: str) -> list[str]:
@@ -82,10 +84,10 @@ def parse_relay_targets(reply_text: str, sender_name: str) -> list[str]:
                 found.append(name)
         return found
 
-    handoff_matches = re.findall(r"(?im)^\s*(?:[-*]\s*)?\*{0,2}NEXT_HANDOFF\*{0,2}\s*[:：]\s*(.+)$", reply_text)
+    handoff_matches = re.findall(r"(?im)^\s*(?:[-*]\s*)?[`*]{0,2}NEXT_HANDOFF[`*]{0,2}\s*[:：]\s*(.+)$", reply_text)
     if handoff_matches:
-        last_line = handoff_matches[-1].strip()
-        if re.search(r"(?i)\bnone\b|无|暂停|人工", last_line):
+        last_line = handoff_matches[-1].strip().strip("`*")
+        if re.search(r"(?i)\bnone\b|\[needs-human\]|无|暂停|人工", last_line):
             return []
         return _extract_mentions(last_line)
 
