@@ -9,6 +9,7 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -28,6 +29,7 @@ AGENTS_META: dict[str, dict[str, str]] = {
 
 _MODEL_CACHE_LOCK = threading.Lock()
 _AGY_MODELS_CACHE: list[dict[str, str]] | None = None
+_CB_MODELS_CACHE: list[dict[str, str]] | None = None
 
 _CACHE_LOCK = threading.Lock()
 _BEADS_CACHE: dict[str, tuple[float, list[dict[str, Any]], str | None]] = {}
@@ -109,8 +111,29 @@ def load_antigravity_models() -> list[dict[str, str]]:
 
 
 def load_codebuddy_models() -> list[dict[str, str]]:
+    global _CB_MODELS_CACHE
+    with _MODEL_CACHE_LOCK:
+        if _CB_MODELS_CACHE is not None:
+            return list(_CB_MODELS_CACHE)
+
     items: list[dict[str, str]] = [{"id": "", "label": "默认模型 (CodeBuddy Default)"}]
     seen: set[str] = {""}
+
+    # 1) Dynamically parse supported models from `codebuddy --help`
+    cb_bin = resolve_executable("codebuddy")
+    if cb_bin:
+        cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cb_bin, "--help"] if cb_bin.lower().endswith(".ps1") else [cb_bin, "--help"]
+        rc, out, err = run_cmd_capture(cmd, Path.home(), timeout=15)
+        help_txt = (out or "") + "\n" + (err or "")
+        m = re.search(r"Currently supported:\s*\(([^)]+)\)", help_txt, flags=re.I | re.S)
+        if m:
+            for raw_id in m.group(1).split(","):
+                mid = re.sub(r"\s+", "", raw_id).strip()
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    items.append({"id": mid, "label": mid})
+
+    # 2) Also merge any custom models defined in ~/.codebuddy/models.json or ~/.workbuddy/models.json
     for cfg_file in (Path.home() / ".codebuddy" / "models.json", Path.home() / ".workbuddy" / "models.json"):
         if not cfg_file.exists():
             continue
@@ -131,7 +154,10 @@ def load_codebuddy_models() -> list[dict[str, str]]:
                         items.append({"id": mid, "label": lbl})
         except Exception:
             pass
-    return items
+
+    with _MODEL_CACHE_LOCK:
+        _CB_MODELS_CACHE = items
+    return list(items)
 
 
 def run_cmd_capture(
