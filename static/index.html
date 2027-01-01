@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Agent Hub v3.2 — 多项目多智能体协作平台</title>
+  <title>Agent Hub v3.2.1 — 多项目多智能体协作平台</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
     <div class="brand-group">
       <span class="brand-dot"></span>
       <span class="brand-title">Agent Hub</span>
-      <span class="badge">v3.2</span>
+      <span class="badge">v3.2.1</span>
       <select id="projectSelect" class="proj-select" title="切换项目"></select>
       <button class="small primary" onclick="openProjectModal()">+ 项目</button>
     </div>
@@ -382,7 +382,7 @@
       </div>
       <div style="display:flex; gap:6px; align-items:center;">
         <button id="fileViewToggleBtn" class="small" onclick="toggleFileRawView()" style="display:none;">查看原文</button>
-        <button class="small" onclick="copyFileContent()">📋 复制全文</button>
+        <button id="fileCopyBtn" class="small" onclick="copyFileContent()">📋 复制全文</button>
         <button class="small" onclick="closeFileModal()">关闭</button>
       </div>
     </div>

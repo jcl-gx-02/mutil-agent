@@ -113,7 +113,6 @@ def classify_threads(
     pid = project["id"]
     beads_by_id = {str(b.get("id")): b for b in beads if b.get("id")}
     saved_channels = DB.list_channels(pid)
-    saved_by_tid = {c["thread_id"]: c for c in saved_channels}
 
     msg_counts: dict[str, int] = {}
     last_ts: dict[str, str] = {}
@@ -216,15 +215,18 @@ class HubV3Handler(BaseHTTPRequestHandler):
             pass
 
     def _send_static(self, rel_path: str) -> None:
-        target = (STATIC_DIR / rel_path.lstrip("/")).resolve()
-        if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+        static_root = STATIC_DIR.resolve()
+        target = (static_root / rel_path.lstrip("/")).resolve()
+        if not target.is_relative_to(static_root) or not target.is_file():
             self._send_json({"error": "Not found"}, 404)
             return
         ctype, _ = mimetypes.guess_type(str(target))
+        ctype = ctype or "application/octet-stream"
+        is_text = ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml")
         data = target.read_bytes()
         try:
             self.send_response(200)
-            self.send_header("Content-Type", (ctype or "application/octet-stream") + "; charset=utf-8")
+            self.send_header("Content-Type", f"{ctype}; charset=utf-8" if is_text else ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
@@ -472,9 +474,37 @@ class HubV3Handler(BaseHTTPRequestHandler):
                 return
 
             if sub == "config":
+                old_settings = proj["settings"]
                 updated = DB.update_project_settings(pid, body)
-                EVENTS.publish(pid, {"type": "config_updated"})
-                self._send_json({"ok": True, "settings": updated})
+                sessions_cleared = 0
+                if updated:
+                    # Auto-invalidate cached CLI sessions when role prompts or permission/sandbox modes change
+                    old_roles = old_settings.get("roles", {})
+                    new_roles = updated.get("roles", {})
+                    checks = (
+                        (
+                            "workbuddy-pm",
+                            old_roles.get("workbuddy") != new_roles.get("workbuddy")
+                            or old_settings.get("workbuddy", {}).get("permission_mode") != updated.get("workbuddy", {}).get("permission_mode"),
+                        ),
+                        (
+                            "codex-dev",
+                            old_roles.get("codex") != new_roles.get("codex")
+                            or old_settings.get("codex", {}).get("sandbox") != updated.get("codex", {}).get("sandbox")
+                            or old_settings.get("codex", {}).get("approve_for_me") != updated.get("codex", {}).get("approve_for_me"),
+                        ),
+                        (
+                            "antigravity-arch",
+                            old_roles.get("antigravity") != new_roles.get("antigravity")
+                            or old_settings.get("antigravity", {}).get("mode") != updated.get("antigravity", {}).get("mode")
+                            or old_settings.get("antigravity", {}).get("sandbox") != updated.get("antigravity", {}).get("sandbox"),
+                        ),
+                    )
+                    for ag_id, changed in checks:
+                        if changed:
+                            sessions_cleared += DB.clear_project_sessions(pid, agent=ag_id)
+                EVENTS.publish(pid, {"type": "config_updated", "sessions_cleared": sessions_cleared})
+                self._send_json({"ok": True, "settings": updated, "sessions_cleared": sessions_cleared})
                 return
 
             if sub == "channels":

@@ -14,6 +14,9 @@ let lastAutoSuggestedMsgId = null;
 let projectDocsCache = [];
 let currentFileData = null;
 let fileShowRaw = false;
+let stateReqSeq = 0;
+let sseDebounceTimer = null;
+const dirtyRoleFields = new Set();
 
 function showToast(msg) {
   const el = document.getElementById("toast");
@@ -53,7 +56,7 @@ function senderMeta(name) {
 
 /* ---------- Full GFM Markdown Renderer (Tables, Lists, Headings, Code Copy) ---------- */
 
-const FILE_EXT_RE = /^(?:(?:main|codex|antigravity):)?(?:[a-zA-Z]:[\\/])?[\w./\\-]+\.(?:md|markdown|csv|tsv|json|py|js|ts|tsx|jsx|toml|ya?ml|txt|log|sh|ps1|sql|html|css|png|jpe?g|webp|gif|svg)(?:#L\d+(?:-L\d+)?)?$/i;
+const FILE_EXT_RE = /^(?:(?:main|codex|antigravity):)?(?:[a-zA-Z]:[\\/])?[\w\u4e00-\u9fff\u3000-\u303f./\\-]+\.(?:md|markdown|csv|tsv|json|py|js|ts|tsx|jsx|toml|ya?ml|txt|log|sh|ps1|sql|html|css|png|jpe?g|webp|gif|svg)(?:#L\d+(?:-L\d+)?)?$/i;
 
 function formatInline(raw) {
   // 1) Extract markdown links before escaping so file:/// and relative doc links open in preview modal
@@ -253,6 +256,7 @@ async function loadMeta(selectProjId = null) {
 async function switchProject(projectId) {
   if (!projectId) return;
   currentProjectId = projectId;
+  dirtyRoleFields.clear();
   localStorage.setItem("hub_v3_project_id", projectId);
   currentThread = localStorage.getItem(`hub_v3_thread_${projectId}`) || "room-main";
   lastMsgSignature = "";
@@ -277,7 +281,8 @@ function connectSSE(projectId) {
     pill.textContent = "● 实时推送";
   });
   sseSource.addEventListener("update", (ev) => {
-    refreshState(false);
+    if (sseDebounceTimer) clearTimeout(sseDebounceTimer);
+    sseDebounceTimer = setTimeout(() => { sseDebounceTimer = null; refreshState(false); }, 150);
     try {
       const data = JSON.parse(ev.data || "{}");
       if (data.type === "thread_interrupted" && data.thread_id === currentThread) {
@@ -295,34 +300,52 @@ function connectSSE(projectId) {
 
 async function refreshState(force = false) {
   if (!currentProjectId) return;
+  const reqSeq = ++stateReqSeq;
+  const reqPid = currentProjectId;
+  const reqTid = currentThread;
   try {
-    const url = `/api/projects/${encodeURIComponent(currentProjectId)}/state?thread_id=${encodeURIComponent(currentThread)}${force ? "&force=1" : ""}`;
+    const url = `/api/projects/${encodeURIComponent(reqPid)}/state?thread_id=${encodeURIComponent(reqTid)}${force ? "&force=1" : ""}`;
     const r = await fetch(url);
-    state = await r.json();
-    if (!state.ok) return;
+    const data = await r.json();
+    if (reqSeq !== stateReqSeq || reqPid !== currentProjectId || reqTid !== currentThread) return;
+    if (!data.ok) return;
+    state = data;
     renderAll();
   } catch (e) {
     console.error(e);
   }
 }
 
+function setSelectPreservingValue(elId, val) {
+  const sel = document.getElementById(elId);
+  if (!sel) return;
+  const v = val || "";
+  if (v && !Array.from(sel.options).some(o => o.value === v)) {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = `${v} (已保存)`;
+    sel.appendChild(opt);
+  }
+  sel.value = v;
+}
+
 function applySettingsToUI(s) {
   if (!s) return;
   if (s.workbuddy) {
     document.getElementById("wbAuto").checked = !!s.workbuddy.auto_dispatch;
-    document.getElementById("wbModel").value = s.workbuddy.model || "";
+    setSelectPreservingValue("wbModel", s.workbuddy.model);
     document.getElementById("wbPerm").value = s.workbuddy.permission_mode || "acceptEdits";
   }
   if (s.codex) {
     document.getElementById("cxAuto").checked = !!s.codex.auto_dispatch;
-    document.getElementById("cxModel").value = s.codex.model || "";
+    setSelectPreservingValue("cxModel", s.codex.model);
     document.getElementById("cxEffort").value = s.codex.effort || "high";
     document.getElementById("cxSandbox").value = s.codex.sandbox || "workspace-write";
     document.getElementById("cxApprove").checked = !!s.codex.approve_for_me;
   }
   if (s.antigravity) {
     document.getElementById("agAuto").checked = !!s.antigravity.auto_dispatch;
-    document.getElementById("agModel").value = s.antigravity.model || "";
+    setSelectPreservingValue("agModel", s.antigravity.model);
     document.getElementById("agEffort").value = s.antigravity.effort || "high";
     document.getElementById("agMode").value = s.antigravity.mode || "bypass";
     document.getElementById("agSandbox").checked = !!s.antigravity.sandbox;
@@ -337,17 +360,17 @@ function applySettingsToUI(s) {
   }
   if (s.roles) {
     const activeEl = document.activeElement;
-    if (s.roles.preset) document.getElementById("rolePresetSelect").value = s.roles.preset;
-    const setIfNotFocused = (id, val) => {
+    if (s.roles.preset && !dirtyRoleFields.size) document.getElementById("rolePresetSelect").value = s.roles.preset;
+    const setIfClean = (id, val) => {
       const el = document.getElementById(id);
-      if (el && el !== activeEl) el.value = val || "";
+      if (el && el !== activeEl && !dirtyRoleFields.has(id)) el.value = val || "";
     };
-    setIfNotFocused("wbRoleName", s.roles.workbuddy && s.roles.workbuddy.display_name);
-    setIfNotFocused("wbRolePrompt", s.roles.workbuddy && s.roles.workbuddy.prompt);
-    setIfNotFocused("cxRoleName", s.roles.codex && s.roles.codex.display_name);
-    setIfNotFocused("cxRolePrompt", s.roles.codex && s.roles.codex.prompt);
-    setIfNotFocused("agRoleName", s.roles.antigravity && s.roles.antigravity.display_name);
-    setIfNotFocused("agRolePrompt", s.roles.antigravity && s.roles.antigravity.prompt);
+    setIfClean("wbRoleName", s.roles.workbuddy && s.roles.workbuddy.display_name);
+    setIfClean("wbRolePrompt", s.roles.workbuddy && s.roles.workbuddy.prompt);
+    setIfClean("cxRoleName", s.roles.codex && s.roles.codex.display_name);
+    setIfClean("cxRolePrompt", s.roles.codex && s.roles.codex.prompt);
+    setIfClean("agRoleName", s.roles.antigravity && s.roles.antigravity.display_name);
+    setIfClean("agRolePrompt", s.roles.antigravity && s.roles.antigravity.prompt);
 
     document.getElementById("chipLabelWb").textContent = "WorkBuddy" + (s.roles.workbuddy && s.roles.workbuddy.display_name ? ` · ${s.roles.workbuddy.display_name}` : "");
     document.getElementById("chipLabelCx").textContent = "Codex" + (s.roles.codex && s.roles.codex.display_name ? ` · ${s.roles.codex.display_name}` : "");
@@ -412,17 +435,21 @@ function renderAll() {
   document.getElementById("groupCountBadge").textContent = String(groups.length);
   document.getElementById("taskCountBadge").textContent = String(tasks.length);
 
-  document.getElementById("groupChannelList").innerHTML = groups.map(c => `
-    <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" onclick="selectThread('${escapeHtml(c.thread_id)}')">
+  document.getElementById("groupChannelList").innerHTML = groups.map(c => {
+    const encTid = encodeURIComponent(c.thread_id);
+    return `
+    <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" onclick="selectThread(decodeURIComponent('${encTid}'))">
       <span class="channel-name"># ${escapeHtml(c.title || c.thread_id)}</span>
       <span class="badge">${c.count}</span>
     </div>
-  `).join("");
+  `;
+  }).join("");
 
   document.getElementById("taskThreadList").innerHTML = tasks.length ? tasks.map(c => {
     const dotCls = c.task_status === "closed" ? "dot-closed" : (c.task_status === "in_progress" ? "dot-prog" : "dot-open");
+    const encTid = encodeURIComponent(c.thread_id);
     return `
-      <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" onclick="selectThread('${escapeHtml(c.thread_id)}')" title="${escapeHtml(c.title)}">
+      <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" onclick="selectThread(decodeURIComponent('${encTid}'))" title="${escapeHtml(c.title)}">
         <span class="dot-sm ${dotCls}"></span>
         <span class="channel-name">${escapeHtml(c.thread_id)}</span>
         <span class="badge">${c.count}</span>
@@ -580,6 +607,9 @@ function renderBeads() {
     const cls = st === "closed" ? "tag-closed" : (st === "in_progress" ? "tag-prog" : "tag-open");
     const nh = (b.labels || []).includes("needs-human");
     const assignee = b.assignee || "antigravity-arch";
+    const encId = encodeURIComponent(b.id);
+    const encAssignee = encodeURIComponent(assignee);
+    const encTitle = encodeURIComponent(b.title || "");
     return `
       <div class="card">
         <div class="card-title">
@@ -589,9 +619,9 @@ function renderBeads() {
         <div class="mono" style="margin-top:3px;">${escapeHtml(b.id)} ${b.assignee ? "· 👤 " + escapeHtml(b.assignee) : ""}</div>
         ${nh ? `<div style="margin-top:4px;"><span class="tag tag-fail">⚠️ needs-human</span></div>` : ""}
         <div class="card-actions">
-          <button class="small" onclick="selectThread('${escapeHtml(b.id)}')">💬 任务线程</button>
-          <button class="small" onclick="prefillTaskPrompt('${escapeHtml(b.id)}','${escapeHtml(assignee)}','${escapeHtml(b.title || "")}')">📝 填入指令</button>
-          ${st !== "closed" ? `<button class="small" onclick="beadAction('${escapeHtml(b.id)}','close')">✅ 关闭</button>` : ""}
+          <button class="small" onclick="selectThread(decodeURIComponent('${encId}'))">💬 任务线程</button>
+          <button class="small" onclick="prefillTaskPrompt(decodeURIComponent('${encId}'),decodeURIComponent('${encAssignee}'),decodeURIComponent('${encTitle}'))">📝 填入指令</button>
+          ${st !== "closed" ? `<button class="small" onclick="beadAction(decodeURIComponent('${encId}'),'close')">✅ 关闭</button>` : ""}
         </div>
       </div>
     `;
@@ -767,7 +797,13 @@ async function saveProjectConfig() {
     body: JSON.stringify(payload),
   });
   const d = await r.json();
-  showToast(d.ok ? "✅ 项目配置已持久化保存" : "❌ 保存失败");
+  if (d.ok) {
+    dirtyRoleFields.clear();
+    const extra = d.sessions_cleared ? `（已自动刷新 ${d.sessions_cleared} 个旧会话）` : "";
+    showToast(`✅ 项目配置已持久化保存${extra}`);
+  } else {
+    showToast("❌ 保存失败");
+  }
 }
 
 function selectThread(tid) {
@@ -995,6 +1031,9 @@ function renderFileModal() {
   toggleBtn.style.display = canRichRender ? "inline-block" : "none";
   toggleBtn.textContent = fileShowRaw ? "渲染视图" : "查看原文";
 
+  const copyBtn = document.getElementById("fileCopyBtn");
+  if (copyBtn) copyBtn.textContent = d.kind === "image" ? "📋 复制路径" : "📋 复制全文";
+
   const body = document.getElementById("fileModalBody");
   if (d.kind === "image") {
     body.innerHTML = `<img src="${d.data_uri}" alt="${escapeHtml(d.rel_path)}" />`;
@@ -1023,11 +1062,11 @@ function renderFileModal() {
     }
     const headers = rows[0];
     const dataRows = rows.slice(1, 501);
-    let html = `<div class="md-body" style="overflow-x:auto;"><table><thead><tr>` + headers.map(h => `<th>${escapeHtml(h)}</th>`).join("") + `</tr></thead><tbody>`;
+    let html = `<div class="md-body"><div class="table-wrap"><table><thead><tr>` + headers.map(h => `<th>${escapeHtml(h)}</th>`).join("") + `</tr></thead><tbody>`;
     for (const r of dataRows) {
       html += `<tr>` + headers.map((_, idx) => `<td>${escapeHtml(r[idx] || "")}</td>`).join("") + `</tr>`;
     }
-    html += `</tbody></table>` + (rows.length > 501 ? `<div class="mono" style="margin-top:8px;">仅预览前 500 行（共 ${rows.length - 1} 行）</div>` : "") + `</div>`;
+    html += `</tbody></table></div>` + (rows.length > 501 ? `<div class="mono" style="margin-top:8px;">仅预览前 500 行（共 ${rows.length - 1} 行）</div>` : "") + `</div>`;
     body.innerHTML = html;
   }
 }
@@ -1043,6 +1082,10 @@ function closeFileModal() {
 
 function copyFileContent() {
   if (!currentFileData) return;
+  if (currentFileData.kind === "image") {
+    navigator.clipboard.writeText(currentFileData.abs_path || currentFileData.rel_path || "").then(() => showToast("📋 图片路径已复制"));
+    return;
+  }
   navigator.clipboard.writeText(currentFileData.content || "").then(() => showToast("📋 文件全文已复制"));
 }
 
@@ -1156,6 +1199,12 @@ document.getElementById("chatInput").addEventListener("keydown", (e) => {
 });
 ["wbAuto","wbModel","wbPerm","cxAuto","cxModel","cxEffort","cxSandbox","cxApprove","agAuto","agModel","agEffort","agMode","agSandbox","relayEnabled","relaySessionReuse","relayFanIn","relayMaxHops","relayIdleMin","relayMaxMin"].forEach(id => {
   document.getElementById(id).addEventListener("change", saveProjectConfig);
+});
+["wbRoleName","wbRolePrompt","cxRoleName","cxRolePrompt","agRoleName","agRolePrompt"].forEach(id => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener("input", () => dirtyRoleFields.add(id));
+  el.addEventListener("change", saveProjectConfig);
 });
 
 (async function boot() {

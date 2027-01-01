@@ -281,6 +281,27 @@ class HubDB:
         norm_repo = str(Path(repo_path).resolve())
         existing = self.get_project_by_path(norm_repo)
         if existing:
+            if existing.get("archived"):
+                merged_settings = deep_merge_settings(settings) if settings else existing["settings"]
+                with self._lock:
+                    self._conn.execute(
+                        """
+                        UPDATE projects
+                        SET archived = 0, name = ?, worktree_codex = ?, worktree_antigravity = ?,
+                            project_key = ?, settings_json = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            name.strip() or existing["name"],
+                            str(Path(worktree_codex).resolve()),
+                            str(Path(worktree_antigravity).resolve()),
+                            project_key or norm_repo,
+                            json.dumps(merged_settings, ensure_ascii=False),
+                            existing["id"],
+                        ),
+                    )
+                    self._conn.commit()
+                return self.get_project(existing["id"])  # type: ignore[return-value]
             return existing
 
         pid = "proj-" + uuid.uuid4().hex[:8]
@@ -587,6 +608,21 @@ class HubDB:
                 cur = self._conn.execute(
                     "DELETE FROM agent_sessions WHERE project_id = ? AND thread_id = ?",
                     (project_id, thread_id),
+                )
+            self._conn.commit()
+            return cur.rowcount
+
+    def clear_project_sessions(self, project_id: str, agent: str | None = None) -> int:
+        with self._lock:
+            if agent:
+                cur = self._conn.execute(
+                    "DELETE FROM agent_sessions WHERE project_id = ? AND agent = ?",
+                    (project_id, agent),
+                )
+            else:
+                cur = self._conn.execute(
+                    "DELETE FROM agent_sessions WHERE project_id = ?",
+                    (project_id,),
                 )
             self._conn.commit()
             return cur.rowcount

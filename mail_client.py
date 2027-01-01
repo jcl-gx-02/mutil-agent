@@ -174,7 +174,8 @@ class AgentMailClient:
                     return cached[1], cached[2]
 
         by_id: dict[Any, dict[str, Any]] = {}
-        err: str | None = None
+        succeeded = 0
+        last_err: str | None = None
         for agent_name in CORE_AGENTS:
             try:
                 res = self.call_tool(
@@ -188,6 +189,7 @@ class AgentMailClient:
                     },
                     repo_path=repo_path,
                 )
+                succeeded += 1
                 items = res if isinstance(res, list) else (res.get("messages", []) if isinstance(res, dict) else [])
                 for item in items:
                     if not isinstance(item, dict):
@@ -204,8 +206,9 @@ class AgentMailClient:
                         if agent_name not in by_id[mid]["recipients"]:
                             by_id[mid]["recipients"].append(agent_name)
             except Exception as e:
-                err = str(e)
+                last_err = str(e)
 
+        err = last_err if succeeded == 0 else None
         messages = list(by_id.values())
         messages.sort(key=lambda m: (str(m.get("created_ts", "")), int(m.get("id", 0) or 0)))
 

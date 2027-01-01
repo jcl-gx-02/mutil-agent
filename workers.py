@@ -271,8 +271,10 @@ class WorkerManager:
                     existing["instruction"] = existing["instruction"] + "\n\n[合并追加指令]\n" + instruction
                     existing["prompt_summary"] = instruction[:120]
                     existing["relay_hop"] = max(existing["relay_hop"], relay_hop)
-                    if wave_id and not existing.get("wave_id"):
-                        existing["wave_id"] = wave_id
+                    if wave_id:
+                        wids = existing.setdefault("wave_ids", [])
+                        if wave_id not in wids:
+                            wids.append(wave_id)
                     self.db.update_run(existing["run_id"], prompt_summary=existing["prompt_summary"], relay_hop=existing["relay_hop"])
                     self._emit(pid, "runs_updated", {"coalesced": existing["run_id"]})
                     return {"run_id": existing["run_id"], "coalesced": True}
@@ -288,7 +290,7 @@ class WorkerManager:
                 "status": "queued",
                 "trigger_source": trigger_source,
                 "relay_hop": relay_hop,
-                "wave_id": wave_id,
+                "wave_ids": [wave_id] if wave_id else [],
                 "resumed": False,
                 "instruction": instruction,
                 "recipients_in_thread": list(recipients_in_thread),
@@ -325,23 +327,61 @@ class WorkerManager:
         t = threading.Thread(target=self._run_worker, args=(slot_key, job), daemon=True)
         t.start()
 
-    def _drop_from_wave_locked(self, wave_id: str | None, agent_name: str) -> None:
-        if not wave_id or wave_id not in self._waves:
+    def _drop_from_waves_locked(self, wave_ids: list[str] | None, agent_name: str, reason: str = "失败或取消") -> list[dict[str, Any]]:
+        aborted: list[dict[str, Any]] = []
+        for wave_id in list(wave_ids or []):
+            w = self._waves.get(wave_id)
+            if not w:
+                continue
+            w["pending_agents"].discard(agent_name)
+            w.setdefault("failed_agents", []).append(agent_name)
+            if not w["pending_agents"]:
+                popped = self._waves.pop(wave_id, None)
+                if popped and popped.get("deferred_handoffs"):
+                    popped["abort_reason"] = reason
+                    aborted.append(popped)
+        return aborted
+
+    def _notify_aborted_waves(self, aborted_waves: list[dict[str, Any]]) -> None:
+        if not aborted_waves or not self.mail:
             return
-        w = self._waves[wave_id]
-        w["pending_agents"].discard(agent_name)
-        if not w["pending_agents"]:
-            self._waves.pop(wave_id, None)
+        for w in aborted_waves:
+            proj = self.db.get_project(w["project_id"])
+            if not proj:
+                continue
+            failed_str = "、".join(f"`{a}`" for a in dict.fromkeys(w.get("failed_agents") or []))
+            handoff_str = "、".join(f"@{t}" for t in (w.get("deferred_handoffs") or []))
+            tid = w["thread_id"]
+            try:
+                self.mail.send_message(
+                    project_key=proj["project_key"],
+                    sender_name="project-owner",
+                    recipients=["workbuddy-pm", "codex-dev", "antigravity-arch"],
+                    subject=f"[{tid}] 并行波次部分中断，已暂停自动放行",
+                    body_md=(
+                        f"⚠️ **并行汇聚波次未完整结束**：成员 {failed_str} {w.get('abort_reason', '异常退出')}。\n\n"
+                        f"已完成成员原本建议继续交接给 {handoff_str}，为防基于不完整产物误推进，系统已**暂停自动放行**。\n"
+                        f"请确认现状后手动勾选目标发送，或点击 **「✨ 续跑建议」** 继续。"
+                    ),
+                    thread_id=tid,
+                    importance="high",
+                    repo_path=proj["repo_path"],
+                )
+            except Exception:
+                pass
+            self._emit(w["project_id"], "thread_interrupted", {"thread_id": tid, "reason": "并行波次部分失败"})
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
         proc_to_kill: subprocess.Popen[str] | None = None
         pid: str | None = None
+        aborted_waves: list[dict[str, Any]] = []
         with self._lock:
             job = self._live_by_id.get(run_id)
             if not job:
                 return {"ok": False, "error": "任务已结束或不存在"}
             pid = job["project_id"]
-            self._drop_from_wave_locked(job.get("wave_id"), job["agent"])
+            aborted_waves = self._drop_from_waves_locked(job.get("wave_ids"), job["agent"], reason="被手动取消")
+            job["wave_ids"] = []
             if job["status"] == "queued":
                 slot_key = (pid, job["agent"])
                 q = self._queues.get(slot_key, [])
@@ -355,12 +395,17 @@ class WorkerManager:
                     duration_sec=0,
                 )
                 self._emit(pid, "runs_updated", {"cancelled": run_id})
-                return {"ok": True, "cancelled": run_id, "was_queued": True}
+                result_queued = {"ok": True, "cancelled": run_id, "was_queued": True}
+            else:
+                job["status"] = "cancelled"
+                job["error"] = "已由用户手动取消"
+                proc_to_kill = self._procs.get(run_id)
+                result_queued = None
 
-            job["status"] = "cancelled"
-            job["error"] = "已由用户手动取消"
-            proc_to_kill = self._procs.get(run_id)
-
+        if aborted_waves:
+            self._notify_aborted_waves(aborted_waves)
+        if result_queued is not None:
+            return result_queued
         if proc_to_kill:
             kill_process_tree(proc_to_kill)
         if pid:
@@ -418,7 +463,7 @@ class WorkerManager:
 
         wt_key = "codex" if agent_name == "codex-dev" else ("antigravity" if agent_name == "antigravity-arch" else "main")
         wts = get_project_worktrees(project, max_age_sec=5.0)
-        my_wt = next((w for w in wts if w["name"] == wt_key), None)
+        my_wt = next((w for w in wts if w["name"] == wt_key), None) or next((w for w in wts if w["name"] == "main"), None)
         if my_wt and my_wt.get("exists") and my_wt.get("branch") != "(非 Git 目录)":
             dirty = my_wt.get("dirty_files") or []
             dirty_str = ", ".join(dirty[:8]) + (" ..." if len(dirty) > 8 else "") if dirty else "干净"
@@ -525,6 +570,7 @@ class WorkerManager:
         prompt: str,
         resume_sid: str | None,
         tmp_out: Path | None,
+        prompt_spill_file: Path | None = None,
     ) -> tuple[list[str], Path, str | None, str, str | None]:
         """Return (cmd, cwd, stdin_payload, preview, deterministic_session_id)."""
         settings = project["settings"]
@@ -565,8 +611,11 @@ class WorkerManager:
             cwd = wt_cx
             cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cx_bin] if cx_bin.lower().endswith(".ps1") else [cx_bin]
             sandbox = cfg.get("sandbox") or "workspace-write"
+            is_git_repo = (cwd / ".git").exists()
             if resume_sid:
                 cmd += ["exec", "resume"]
+                if not is_git_repo:
+                    cmd += ["--skip-git-repo-check"]
                 if tmp_out:
                     cmd += ["-o", str(tmp_out)]
                 if cfg.get("model"):
@@ -579,6 +628,8 @@ class WorkerManager:
                 preview = f"codex exec resume {resume_sid[:8]}" + (f" -m {cfg['model']}" if cfg.get("model") else "")
             else:
                 cmd += ["exec", "-C", str(cwd), "--color", "never"]
+                if not is_git_repo:
+                    cmd += ["--skip-git-repo-check"]
                 if tmp_out:
                     cmd += ["-o", str(tmp_out)]
                 if is_isolated_wt and repo.exists() and repo.resolve() != cwd.resolve():
@@ -620,13 +671,28 @@ class WorkerManager:
             mode_desc = f"--mode {mode}"
         if cfg.get("sandbox"):
             cmd += ["--sandbox"]
+        added_dirs: set[str] = set()
         if is_isolated_wt:
             for extra in (repo, wt_cx):
                 if extra.exists() and extra.resolve() != cwd.resolve():
-                    cmd += ["--add-dir", str(extra)]
+                    k = str(extra.resolve()).lower()
+                    if k not in added_dirs:
+                        added_dirs.add(k)
+                        cmd += ["--add-dir", str(extra)]
         if resume_sid:
             cmd += ["--resume", resume_sid]
-        cmd += [f"--print={prompt}"]
+        if prompt_spill_file is not None:
+            spill_dir = str(prompt_spill_file.parent.resolve())
+            if spill_dir.lower() not in added_dirs:
+                added_dirs.add(spill_dir.lower())
+                cmd += ["--add-dir", spill_dir]
+            short_prompt = (
+                f"本轮完整任务指令与上下文因篇幅较长已写入临时文件 `{prompt_spill_file}`（UTF-8）。\n"
+                f"请首先完整读取该文件，并严格按照其中所有角色职责、协作协议与任务指令执行后作答。"
+            )
+            cmd += [f"--print={short_prompt}"]
+        else:
+            cmd += [f"--print={prompt}"]
         preview = f"agy {'[resume] ' if resume_sid else ''}{mode_desc}" + (f" --model {model_id}" if model_id else "")
         return cmd, cwd, None, preview, None
 
@@ -643,6 +709,7 @@ class WorkerManager:
         """Run one CLI process, streaming live logs / stream-json events, returning structured result."""
         run_id = job["run_id"]
         tmp_out: Path | None = None
+        tmp_prompt: Path | None = None
         proc: subprocess.Popen[str] | None = None
         env = build_env(project["repo_path"])
 
@@ -651,8 +718,15 @@ class WorkerManager:
                 fd, tmp_name = tempfile.mkstemp(prefix="codex-v32-", suffix=".txt")
                 os.close(fd)
                 tmp_out = Path(tmp_name)
+            elif agent_name == "antigravity-arch" and len(prompt) > 18000:
+                fd, tmp_p = tempfile.mkstemp(prefix="agy-prompt-", suffix=".txt")
+                os.close(fd)
+                tmp_prompt = Path(tmp_p)
+                tmp_prompt.write_text(prompt, encoding="utf-8")
 
-            cmd, cwd, stdin_payload, preview, det_sid = self._build_cli_command(project, agent_name, prompt, resume_sid, tmp_out)
+            cmd, cwd, stdin_payload, preview, det_sid = self._build_cli_command(
+                project, agent_name, prompt, resume_sid, tmp_out, prompt_spill_file=tmp_prompt
+            )
             with self._lock:
                 job["command_preview"] = preview
                 job["resumed"] = bool(resume_sid)
@@ -780,11 +854,12 @@ class WorkerManager:
                 "session_id": captured_sid[0],
             }
         finally:
-            if tmp_out and tmp_out.exists():
-                try:
-                    tmp_out.unlink()
-                except Exception:
-                    pass
+            for tmp_f in (tmp_out, tmp_prompt):
+                if tmp_f and tmp_f.exists():
+                    try:
+                        tmp_f.unlink()
+                    except Exception:
+                        pass
             with self._lock:
                 self._procs.pop(run_id, None)
 
@@ -842,7 +917,8 @@ class WorkerManager:
         pid, agent_name = slot_key
         run_id = job["run_id"]
         thread_id = job["thread_id"]
-        wave_id = job.get("wave_id")
+        aborted_waves: list[dict[str, Any]] = []
+        fail_reason = "执行失败"
 
         try:
             project = self.db.get_project(pid)
@@ -870,22 +946,35 @@ class WorkerManager:
             saved_session = self.db.get_session(pid, thread_id, agent_name) if use_resume else None
             resume_sid = saved_session["session_id"] if saved_session else None
 
+            first_attempt_start = time.time()
             prompt = self._build_prompt(project, agent_name, thread_id, job["instruction"], thread_msgs, resumed_session=saved_session)
             exec_res = self._execute_cli_once(project, job, agent_name, prompt, resume_sid, idle_timeout_sec, max_timeout_sec)
 
-            # Transparent auto-fallback if a resumed session expired/failed immediately
+            # Transparent auto-fallback if a resumed session expired/failed rapidly or reported session error
             with self._lock:
                 was_cancelled = job["status"] == "cancelled"
+            first_elapsed = time.time() - first_attempt_start
+            low_reply = (exec_res["final_reply"] or "").lower()
             if (
                 not was_cancelled
                 and not exec_res["timeout_kind"]
                 and resume_sid
                 and exec_res["rc"] != 0
-                and (not exec_res["final_reply"] or "session" in exec_res["final_reply"].lower() or "conversation" in exec_res["final_reply"].lower() or "not found" in exec_res["final_reply"].lower())
+                and (
+                    first_elapsed < 45
+                    or not exec_res["final_reply"]
+                    or "session" in low_reply
+                    or "conversation" in low_reply
+                    or "not found" in low_reply
+                    or "resume" in low_reply
+                )
             ):
                 self.db.clear_session(pid, thread_id, agent_name)
                 with self._lock:
-                    job["log_chunks"].append("\n[Hub v3.2] 检测到旧会话失效，已自动回退为全新会话重试...\n")
+                    now_retry = time.time()
+                    job["started_epoch"] = now_retry
+                    job["last_activity_epoch"] = now_retry
+                    job["log_chunks"].append("\n[Hub v3.2.1] 检测到旧会话复用失败，已自动回退为全新会话冷启动重试...\n")
                 fresh_prompt = self._build_prompt(project, agent_name, thread_id, job["instruction"], thread_msgs, resumed_session=None)
                 exec_res = self._execute_cli_once(project, job, agent_name, fresh_prompt, None, idle_timeout_sec, max_timeout_sec)
 
@@ -893,6 +982,7 @@ class WorkerManager:
                 was_cancelled = job["status"] == "cancelled"
 
             if was_cancelled:
+                fail_reason = "被手动取消"
                 self.db.update_run(
                     run_id,
                     status="cancelled",
@@ -905,6 +995,7 @@ class WorkerManager:
                 return
 
             if exec_res["timeout_kind"]:
+                fail_reason = f"超时中断（{exec_res['timeout_kind']}）"
                 err_msg = f"执行超时：{exec_res['timeout_kind']}，已自动终止。"
                 tail = job["output_tail"].strip()
                 body_detail = f"⚠️ {err_msg}"
@@ -939,6 +1030,7 @@ class WorkerManager:
             if rc != 0 and not final_reply:
                 raise RuntimeError(f"CLI 返回退出码 {rc}")
             if rc != 0:
+                fail_reason = f"退出码异常 (rc={rc})"
                 final_reply = f"⚠️ CLI 返回退出码 {rc}，输出如下：\n\n{final_reply}"
             if not final_reply:
                 final_reply = "(已完成执行，但未产生文本输出)"
@@ -973,36 +1065,54 @@ class WorkerManager:
             )
             self._emit(pid, "message_added", {"thread_id": thread_id, "from": agent_name})
 
-            # v3.2 Auto-Relay with Fan-In Barrier support
+            # v3.2.1 Auto-Relay with multi-wave Fan-In Barrier support
             latest_proj = self.db.get_project(pid)
             if rc == 0 and latest_proj:
                 next_targets = parse_relay_targets(final_reply, agent_name)
-                if wave_id:
-                    release_targets: list[str] | None = None
-                    completed_peers: list[str] = []
-                    with self._lock:
-                        w = self._waves.get(wave_id)
-                        if w:
-                            w["pending_agents"].discard(agent_name)
-                            if agent_name not in w["completed_agents"]:
-                                w["completed_agents"].append(agent_name)
-                            for nt in next_targets:
-                                if nt not in w["pending_agents"] and nt not in w["deferred_handoffs"]:
-                                    w["deferred_handoffs"].append(nt)
-                            if not w["pending_agents"]:
-                                release_targets = list(w["deferred_handoffs"])
-                                completed_peers = list(w["completed_agents"])
-                                self._waves.pop(wave_id, None)
-                            else:
-                                self._emit(pid, "wave_waiting", {"wave_id": wave_id, "waiting_for": list(w["pending_agents"])})
-                    if release_targets:
-                        peers_str = "并行波次（" + "、".join(f"`{a}`" for a in completed_peers) + "）已全部"
-                        self._trigger_relay_targets(latest_proj, thread_id, peers_str, release_targets)
-                elif next_targets:
+                released_batches: list[tuple[list[str], list[str]]] = []
+                had_waves = False
+                with self._lock:
+                    bound_wids = list(job.get("wave_ids") or [])
+                    job["wave_ids"] = []
+                    for wid in bound_wids:
+                        w = self._waves.get(wid)
+                        if not w:
+                            continue
+                        had_waves = True
+                        w["pending_agents"].discard(agent_name)
+                        if agent_name not in w["completed_agents"]:
+                            w["completed_agents"].append(agent_name)
+                        for nt in next_targets:
+                            if nt not in w["pending_agents"] and nt not in w["deferred_handoffs"]:
+                                w["deferred_handoffs"].append(nt)
+                        if not w["pending_agents"]:
+                            if w["deferred_handoffs"] and not w.get("failed_agents"):
+                                released_batches.append((list(w["completed_agents"]), list(w["deferred_handoffs"])))
+                            elif w["deferred_handoffs"] and w.get("failed_agents"):
+                                w["abort_reason"] = "波次内其他成员失败或被取消"
+                                aborted_waves.append(w)
+                            self._waves.pop(wid, None)
+                        else:
+                            self._emit(pid, "wave_waiting", {"wave_id": wid, "waiting_for": list(w["pending_agents"])})
+
+                if released_batches:
+                    merged_peers: list[str] = []
+                    merged_targets: list[str] = []
+                    for peers, tgs in released_batches:
+                        for p_ag in peers:
+                            if p_ag not in merged_peers:
+                                merged_peers.append(p_ag)
+                        for t_ag in tgs:
+                            if t_ag not in merged_targets:
+                                merged_targets.append(t_ag)
+                    peers_str = "并行波次（" + "、".join(f"`{a}`" for a in merged_peers) + "）已全部"
+                    self._trigger_relay_targets(latest_proj, thread_id, peers_str, merged_targets)
+                elif not had_waves and next_targets:
                     self._trigger_relay_targets(latest_proj, thread_id, f"上一环节由 `{agent_name}` ", next_targets)
 
         except Exception as e:
             err_str = str(e)
+            fail_reason = f"执行异常（{err_str[:80]}）"
             full_log = strip_ansi("".join(job.get("log_chunks", [])))
             self.db.update_run(
                 run_id,
@@ -1033,10 +1143,15 @@ class WorkerManager:
             with self._lock:
                 self._procs.pop(run_id, None)
                 self._live_by_id.pop(run_id, None)
-                self._drop_from_wave_locked(wave_id, agent_name)
+                remaining_wids = list(job.get("wave_ids") or [])
+                job["wave_ids"] = []
+                if remaining_wids:
+                    aborted_waves.extend(self._drop_from_waves_locked(remaining_wids, agent_name, reason=fail_reason))
                 if self._running.get(slot_key) is job:
                     self._running.pop(slot_key, None)
                 self._start_next_locked(slot_key)
+            if aborted_waves:
+                self._notify_aborted_waves(aborted_waves)
             self._emit(pid, "runs_updated", {"finished": run_id})
 
     # ---------- Smart Resume Suggester ----------
@@ -1217,7 +1332,7 @@ class WorkerManager:
             '{"diagnosis":"不超过60字的中文现场诊断","suggestions":[{"label":"简短按钮名","targets":["codex-dev"],"prompt":"可直接发给群聊的中文续跑指令"}]}\n'
             "targets 只能从 workbuddy-pm, codex-dev, antigravity-arch 中选。\n\n"
             f"线程: {thread_id}\n未关闭任务:\n" + "\n".join(open_issues) + f"\n\n最近消息:\n{msgs_txt}\n\n上次执行尾日志:\n{tail}\n"
-        )
+        )[:12000]
         try:
             proc = subprocess.run(
                 [agy_bin, "--output-format", "text", "--mode", "plan", f"--print={prompt}"],

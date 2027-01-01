@@ -267,6 +267,27 @@ def _inspect_single_worktree(name: str, path: Path) -> dict[str, Any]:
     }
 
 
+def _unique_worktree_roots(project: dict[str, Any]) -> dict[str, Path]:
+    """Return deduplicated worktree roots (lightweight/shared projects share 1 folder -> only 'main')."""
+    raw = (
+        ("main", Path(project["repo_path"])),
+        ("codex", Path(project["worktree_codex"])),
+        ("antigravity", Path(project["worktree_antigravity"])),
+    )
+    roots: dict[str, Path] = {}
+    seen_resolved: set[str] = set()
+    for name, p in raw:
+        try:
+            key = str(p.resolve()).lower() if os.name == "nt" else str(p.resolve())
+        except Exception:
+            key = str(p).lower() if os.name == "nt" else str(p)
+        if key in seen_resolved:
+            continue
+        seen_resolved.add(key)
+        roots[name] = p
+    return roots
+
+
 def get_project_worktrees(
     project: dict[str, Any],
     max_age_sec: float = 10.0,
@@ -280,11 +301,7 @@ def get_project_worktrees(
             if cached and (now - cached[0]) < max_age_sec:
                 return cached[1]
 
-    wts = [
-        _inspect_single_worktree("main", Path(project["repo_path"])),
-        _inspect_single_worktree("codex", Path(project["worktree_codex"])),
-        _inspect_single_worktree("antigravity", Path(project["worktree_antigravity"])),
-    ]
+    wts = [_inspect_single_worktree(name, path) for name, path in _unique_worktree_roots(project).items()]
     with _CACHE_LOCK:
         _WT_CACHE[pid] = (time.time(), wts)
     return wts
@@ -380,11 +397,7 @@ def read_project_file(project: dict[str, Any], raw_path: str, preferred_wt: str 
     if len(cleaned) >= 3 and cleaned[0] == "/" and cleaned[2] == ":":
         cleaned = cleaned[1:]
 
-    wt_roots: dict[str, Path] = {
-        "main": Path(project["repo_path"]),
-        "codex": Path(project["worktree_codex"]),
-        "antigravity": Path(project["worktree_antigravity"]),
-    }
+    wt_roots = _unique_worktree_roots(project)
 
     matches: dict[str, tuple[Path, str, float]] = {}  # wt_name -> (abs_path, rel_path, mtime)
     cand_p = Path(cleaned)
@@ -493,11 +506,7 @@ def read_project_file(project: dict[str, Any], raw_path: str, preferred_wt: str 
 
 def list_project_docs(project: dict[str, Any], limit: int = 160) -> list[dict[str, Any]]:
     """List viewable docs/reports/handoffs/data files across all 3 worktrees."""
-    wt_roots: dict[str, Path] = {
-        "main": Path(project["repo_path"]),
-        "codex": Path(project["worktree_codex"]),
-        "antigravity": Path(project["worktree_antigravity"]),
-    }
+    wt_roots = _unique_worktree_roots(project)
     scan_dirs = ("reports", "docs", "handoffs", "data")
     root_docs = ("AGENTS.md", "README.md")
     items: list[dict[str, Any]] = []
