@@ -51,6 +51,12 @@ SLOT_DEFAULTS: dict[str, tuple[str, str]] = {
     "antigravity-arch": ("antigravity", "agy"),
 }
 
+SESSION_MAX_TURNS = 10
+SESSION_MAX_TOKENS = 250_000
+SESSION_MAX_STEPS = 80
+MAX_CONSECUTIVE_AGY_ERRORS = 5
+NETWORK_RESET_RE = re.compile(r"(?i)(wsasend|forcibly closed|connection reset|network issue|timed out|eof|broken pipe)")
+
 
 def get_slot_engine_cfg(settings: dict[str, Any], agent_name: str) -> tuple[str, str, dict[str, Any]]:
     """Return (slot_key, active_engine, slot_cfg_dict) decoupled from logical seat identity."""
@@ -865,6 +871,8 @@ class WorkerManager:
             agy_final_response: list[str] = []
             agy_stream_deltas: list[str] = []
             display_lines: list[str] = []
+            agy_metrics: dict[str, int] = {"total_tokens": 0, "max_step": 0, "consecutive_errors": 0}
+            circuit_broken: list[str | None] = [None]
 
             def _reader() -> None:
                 assert proc is not None and proc.stdout is not None
@@ -874,6 +882,7 @@ class WorkerManager:
                         try:
                             ev = json.loads(clean_ln)
                             etype = ev.get("event")
+                            refresh_activity = True
                             if etype == "init":
                                 cid = ev.get("conversation_id")
                                 if cid:
@@ -884,11 +893,24 @@ class WorkerManager:
                                 su = ev.get("step_update") or {}
                                 if su.get("conversation_id"):
                                     captured_sid[0] = str(su["conversation_id"])
+                                step_idx = su.get("step_index")
+                                if isinstance(step_idx, int) and step_idx > agy_metrics["max_step"]:
+                                    agy_metrics["max_step"] = step_idx
                                 stype = su.get("step_type", "step")
                                 sstate = su.get("state", "")
                                 delta = su.get("text_delta") or ""
                                 if delta:
                                     agy_stream_deltas.append(delta)
+                                if stype == "error_message":
+                                    refresh_activity = False
+                                    agy_metrics["consecutive_errors"] += 1
+                                    if agy_metrics["consecutive_errors"] >= MAX_CONSECUTIVE_AGY_ERRORS:
+                                        circuit_broken[0] = (
+                                            f"连续出现 {agy_metrics['consecutive_errors']} 次网络/服务端错误"
+                                            "（疑似本地代理断连或会话过大），已自动提前熔断"
+                                        )
+                                else:
+                                    agy_metrics["consecutive_errors"] = 0
                                 tool_name = su.get("tool_name") or (su.get("tool_call") or {}).get("name") or ""
                                 human_ln = f"• [step {su.get('step_index', '?')}] {stype}{(':' + tool_name) if tool_name else ''} ({sstate})"
                                 if delta.strip():
@@ -900,19 +922,23 @@ class WorkerManager:
                                 if res_obj.get("response"):
                                     agy_final_response.append(str(res_obj["response"]))
                                 usage = res_obj.get("usage") or {}
+                                tt = usage.get("total_tokens")
+                                if isinstance(tt, int) and tt > agy_metrics["total_tokens"]:
+                                    agy_metrics["total_tokens"] = tt
                                 human_ln = f"✓ [result] status={res_obj.get('status')} dur={res_obj.get('duration_seconds', 0):.1f}s tokens={usage.get('total_tokens', '?')}"
                             else:
                                 human_ln = clean_ln[:180]
                             with self._lock:
                                 job["log_chunks"].append(human_ln + "\n")
-                                job["last_activity_epoch"] = time.time()
+                                if refresh_activity:
+                                    job["last_activity_epoch"] = time.time()
                                 display_lines.append(human_ln)
                                 job["output_tail"] = "\n".join(display_lines[-6:])[-500:]
                             continue
                         except Exception:
                             pass
 
-                    # Normal text line (Codex / CodeBuddy / Claude / fallback stderr)
+                    # Normal text line (Codex / CodeBuddy / fallback stderr)
                     if active_engine == "codex" and not captured_sid[0]:
                         m = CODEX_SID_RE.match(clean_ln)
                         if m:
@@ -930,6 +956,10 @@ class WorkerManager:
             timeout_kind: str | None = None
             while proc.poll() is None:
                 now = time.time()
+                if circuit_broken[0]:
+                    timeout_kind = circuit_broken[0]
+                    kill_process_tree(proc)
+                    break
                 if (now - job["started_epoch"]) > max_timeout_sec:
                     timeout_kind = f"总时长超过上限（>{max_timeout_sec // 60}分钟）"
                     kill_process_tree(proc)
@@ -958,6 +988,9 @@ class WorkerManager:
                 "rc": rc,
                 "engine": active_engine,
                 "timeout_kind": timeout_kind,
+                "circuit_broken": bool(circuit_broken[0]),
+                "total_tokens": agy_metrics["total_tokens"],
+                "max_step": agy_metrics["max_step"],
                 "final_reply": final_reply,
                 "full_log": full_log,
                 "used_raw_log_fallback": used_raw_log_fallback,
@@ -1174,10 +1207,19 @@ class WorkerManager:
                 return
 
             if exec_res["timeout_kind"]:
-                fail_reason = f"超时中断（{exec_res['timeout_kind']}）"
-                err_msg = f"执行超时：{exec_res['timeout_kind']}，已自动终止。"
+                # If a resumed session triggered circuit breaker or became oversized, auto-clear it for next retry
+                rotated_note = ""
+                if saved_session and (
+                    exec_res.get("circuit_broken")
+                    or int(exec_res.get("max_step") or 0) >= SESSION_MAX_STEPS
+                    or int(exec_res.get("total_tokens") or 0) >= SESSION_MAX_TOKENS
+                ):
+                    self.db.clear_session(pid, thread_id, agent_name)
+                    rotated_note = "\n\n🧹 已自动清理可能过于庞大的旧复用会话，下次重跑将轻装冷启动。"
+                fail_reason = f"中断（{exec_res['timeout_kind']}）"
+                err_msg = f"执行已终止：{exec_res['timeout_kind']}。"
                 tail = job["output_tail"].strip()
-                body_detail = f"⚠️ {err_msg}"
+                body_detail = f"⚠️ {err_msg}{rotated_note}"
                 if tail:
                     body_detail += f"\n\n**终止前最后进度日志**：\n```\n{tail}\n```"
                 self.db.update_run(
@@ -1194,7 +1236,7 @@ class WorkerManager:
                         project_key=project["project_key"],
                         sender_name=agent_name,
                         recipients=["project-owner"],
-                        subject=f"[{thread_id}] {AGENTS_META[agent_name]['label']} 执行超时",
+                        subject=f"[{thread_id}] {AGENTS_META[agent_name]['label']} {'网络熔断' if exec_res.get('circuit_broken') else '执行超时'}",
                         body_md=body_detail,
                         thread_id=thread_id,
                         importance="high",
@@ -1235,10 +1277,33 @@ class WorkerManager:
             if not final_reply:
                 final_reply = "(已完成执行，但未产生文本输出)"
 
-            # Save captured session_id scoped by engine (skip overwriting primary session on automatic fallback turns)
+            # Auto-clear oversized or network-broken resumed session on failure
+            if rc != 0 and saved_session:
+                tail_err_txt = (exec_res["full_log"] or "")[-3000:]
+                if (
+                    NETWORK_RESET_RE.search(tail_err_txt)
+                    or int(exec_res.get("max_step") or 0) >= SESSION_MAX_STEPS
+                    or int(exec_res.get("total_tokens") or 0) >= SESSION_MAX_TOKENS
+                ):
+                    self.db.clear_session(pid, thread_id, agent_name)
+                    final_reply += "\n\n> 🧹 检测到旧复用会话过大或网络中断，已自动清理该缓存会话，下一轮将轻装冷启动。"
+
+            # Save captured session_id scoped by engine, with auto-rotation guard to prevent context snowballing
             if rc == 0 and use_resume and not used_fallback_banner and exec_res.get("session_id"):
-                scoped_sid = encode_scoped_session(active_engine, str(exec_res["session_id"]))
-                self.db.upsert_session(pid, thread_id, agent_name, scoped_sid, last_msg_id=max_seen_msg_id)
+                next_turn = (int(saved_session.get("turn_count") or 0) + 1) if saved_session else 1
+                tot_tok = int(exec_res.get("total_tokens") or 0)
+                max_st = int(exec_res.get("max_step") or 0)
+                if next_turn >= SESSION_MAX_TURNS or tot_tok >= SESSION_MAX_TOKENS or max_st >= SESSION_MAX_STEPS:
+                    self.db.clear_session(pid, thread_id, agent_name)
+                    final_reply += (
+                        f"\n\n> 🧹 **会话已自动轮换**（累计第 {next_turn} 轮"
+                        + (f" / {tot_tok:,} tokens" if tot_tok else "")
+                        + (f" / {max_st} 步" if max_st else "")
+                        + "），下一轮将自动轻装冷启动以防超时断连。"
+                    )
+                else:
+                    scoped_sid = encode_scoped_session(active_engine, str(exec_res["session_id"]))
+                    self.db.upsert_session(pid, thread_id, agent_name, scoped_sid, last_msg_id=max_seen_msg_id)
 
             reply_to = list(dict.fromkeys(["project-owner"] + [r for r in job["recipients_in_thread"] if r != agent_name]))
             if self.mail:

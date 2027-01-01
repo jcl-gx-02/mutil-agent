@@ -293,7 +293,7 @@ class HubV3Handler(BaseHTTPRequestHandler):
             ]
             self._send_json(
                 {
-                    "version": "3.3.0",
+                    "version": "3.3.1",
                     "agents": AGENTS_META,
                     "role_presets": ROLE_PRESETS,
                     "engines": engines_list,
