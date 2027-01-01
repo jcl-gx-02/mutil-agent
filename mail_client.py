@@ -17,6 +17,25 @@ from typing import Any
 DEFAULT_AGENT_MAIL_URL = os.environ.get("AGENT_MAIL_URL", "http://127.0.0.1:8765/mcp/")
 
 CORE_AGENTS = ("project-owner", "workbuddy-pm", "codex-dev", "antigravity-arch")
+MAX_MAIL_BODY_BYTES = 512 * 1024  # Safe cap well below Agent Mail's 1 MB hard limit
+
+
+def _truncate_body_utf8(body_md: str, max_bytes: int = MAX_MAIL_BODY_BYTES) -> str:
+    """Safely cap UTF-8 byte length while preserving head context and tail conclusions/errors."""
+    raw = (body_md or "").encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return body_md or ""
+    notice = (
+        f"\n\n... [内容过长，原始体积 {len(raw):,} bytes 已超过 Agent Mail 安全上限，"
+        "中间部分已自动省略；完整输出请查看右侧「📜 日志」或本地交付文档] ...\n\n"
+    )
+    notice_bytes = len(notice.encode("utf-8"))
+    budget = max(4096, max_bytes - notice_bytes)
+    head_budget = int(budget * 0.35)
+    tail_budget = budget - head_budget
+    head = raw[:head_budget].decode("utf-8", errors="ignore").rstrip()
+    tail = raw[-tail_budget:].decode("utf-8", errors="ignore").lstrip()
+    return head + notice + tail
 
 
 def resolve_token(repo_path: str | None = None) -> str:
@@ -230,6 +249,7 @@ class AgentMailClient:
         clean_to = [r for r in recipients if r != sender_name]
         if not clean_to:
             clean_to = ["project-owner"] if sender_name != "project-owner" else ["antigravity-arch"]
+        safe_body = _truncate_body_utf8(body_md)
         res = self.call_tool(
             "send_message",
             {
@@ -237,7 +257,7 @@ class AgentMailClient:
                 "sender_name": sender_name,
                 "to": clean_to,
                 "subject": subject[:120],
-                "body_md": body_md,
+                "body_md": safe_body,
                 "thread_id": thread_id,
                 "importance": importance,
             },

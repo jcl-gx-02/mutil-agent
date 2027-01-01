@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Agent Hub v3.2.1 — 多项目多智能体协作平台</title>
+  <title>Agent Hub v3.3 — 多项目多智能体协作平台</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
     <div class="brand-group">
       <span class="brand-dot"></span>
       <span class="brand-title">Agent Hub</span>
-      <span class="badge">v3.2.1</span>
+      <span class="badge">v3.3</span>
       <select id="projectSelect" class="proj-select" title="切换项目"></select>
       <button class="small primary" onclick="openProjectModal()">+ 项目</button>
     </div>
@@ -69,29 +69,54 @@
     <div class="cfg-grid">
       <div class="cfg-card wb">
         <div class="cfg-head">
-          <span style="color:var(--workbuddy)">● WorkBuddy / CodeBuddy</span>
+          <span style="color:var(--workbuddy)">● WorkBuddy 席位</span>
           <label class="switch"><input type="checkbox" id="wbAuto" /> CLI自动应答</label>
+        </div>
+        <div class="cfg-row">
+          <select id="wbEngine" title="主执行引擎（额度不足时可临时切其他 CLI 顶班）"></select>
+          <select id="wbFallback" title="主引擎额度/限流受限时自动顶班的备用引擎"></select>
         </div>
         <div class="cfg-row">
           <input type="text" id="wbRoleName" placeholder="角色名（如：主方案专家）" />
           <select id="wbModel"></select>
         </div>
         <div class="cfg-row">
+          <select id="wbEffort" style="display:none;">
+            <option value="low">推理: low</option>
+            <option value="medium">推理: medium</option>
+            <option value="high">推理: high</option>
+            <option value="xhigh">推理: xhigh</option>
+          </select>
           <select id="wbPerm">
             <option value="plan">plan（只读）</option>
             <option value="acceptEdits">acceptEdits（自动改文件）</option>
             <option value="auto">auto（智能审批）</option>
-            <option value="bypassPermissions">bypassPermissions（全自动 -y）</option>
+            <option value="bypassPermissions">bypassPermissions（全自动）</option>
+          </select>
+          <select id="wbCodexSandbox" style="display:none;">
+            <option value="read-only">read-only</option>
+            <option value="workspace-write">workspace-write</option>
+            <option value="danger-full-access">danger-full-access</option>
+          </select>
+          <select id="wbAgyMode" style="display:none;">
+            <option value="plan">plan</option>
+            <option value="accept-edits">accept-edits</option>
+            <option value="auto">auto</option>
+            <option value="bypass">bypass（免弹窗）</option>
           </select>
           <span id="wbCliHint" style="font-size:11px; color:var(--muted);">检测 CLI...</span>
         </div>
-        <textarea id="wbRolePrompt" class="role-prompt" placeholder="本项目给 WorkBuddy 的专属角色提示词..."></textarea>
+        <textarea id="wbRolePrompt" class="role-prompt" placeholder="本项目给 WorkBuddy 席位的专属角色提示词..."></textarea>
       </div>
 
       <div class="cfg-card cx">
         <div class="cfg-head">
-          <span style="color:var(--codex)">● Codex</span>
+          <span style="color:var(--codex)">● Codex 席位</span>
           <label class="switch"><input type="checkbox" id="cxAuto" /> CLI自动应答</label>
+        </div>
+        <div class="cfg-row">
+          <select id="cxEngine" title="主执行引擎（Codex 额度用完可一键切 Antigravity / CodeBuddy 原地顶班）"></select>
+          <select id="cxFallback" title="主引擎额度/限流受限时自动顶班的备用引擎"></select>
         </div>
         <div class="cfg-row">
           <input type="text" id="cxRoleName" placeholder="角色名（如：红队质疑专家）" />
@@ -109,15 +134,31 @@
             <option value="workspace-write">workspace-write</option>
             <option value="danger-full-access">danger-full-access</option>
           </select>
-          <label class="switch"><input type="checkbox" id="cxApprove" /> 自动审批</label>
+          <label id="cxApproveWrap" class="switch"><input type="checkbox" id="cxApprove" /> 自动审批</label>
+          <select id="cxPerm" style="display:none;">
+            <option value="plan">plan（只读）</option>
+            <option value="acceptEdits">acceptEdits（自动改文件）</option>
+            <option value="auto">auto（智能审批）</option>
+            <option value="bypassPermissions">bypassPermissions（全自动）</option>
+          </select>
+          <select id="cxAgyMode" style="display:none;">
+            <option value="plan">plan</option>
+            <option value="accept-edits">accept-edits</option>
+            <option value="auto">auto</option>
+            <option value="bypass">bypass（免弹窗）</option>
+          </select>
         </div>
-        <textarea id="cxRolePrompt" class="role-prompt" placeholder="本项目给 Codex 的专属角色提示词..."></textarea>
+        <textarea id="cxRolePrompt" class="role-prompt" placeholder="本项目给 Codex 席位的专属角色提示词..."></textarea>
       </div>
 
       <div class="cfg-card ag">
         <div class="cfg-head">
-          <span style="color:var(--antigravity)">● Antigravity</span>
+          <span style="color:var(--antigravity)">● Antigravity 席位</span>
           <label class="switch"><input type="checkbox" id="agAuto" /> CLI自动应答</label>
+        </div>
+        <div class="cfg-row">
+          <select id="agEngine" title="主执行引擎（额度不足时可临时切其他 CLI 顶班）"></select>
+          <select id="agFallback" title="主引擎额度/限流受限时自动顶班的备用引擎"></select>
         </div>
         <div class="cfg-row">
           <input type="text" id="agRoleName" placeholder="角色名（如：综合裁决专家）" />
@@ -136,9 +177,20 @@
             <option value="auto">auto</option>
             <option value="bypass">bypass（免弹窗）</option>
           </select>
-          <label class="switch"><input type="checkbox" id="agSandbox" /> 沙箱</label>
+          <label id="agSandboxWrap" class="switch"><input type="checkbox" id="agSandbox" /> 沙箱</label>
+          <select id="agPerm" style="display:none;">
+            <option value="plan">plan（只读）</option>
+            <option value="acceptEdits">acceptEdits（自动改文件）</option>
+            <option value="auto">auto（智能审批）</option>
+            <option value="bypassPermissions">bypassPermissions（全自动）</option>
+          </select>
+          <select id="agCodexSandbox" style="display:none;">
+            <option value="read-only">read-only</option>
+            <option value="workspace-write">workspace-write</option>
+            <option value="danger-full-access">danger-full-access</option>
+          </select>
         </div>
-        <textarea id="agRolePrompt" class="role-prompt" placeholder="本项目给 Antigravity 的专属角色提示词..."></textarea>
+        <textarea id="agRolePrompt" class="role-prompt" placeholder="本项目给 Antigravity 席位的专属角色提示词..."></textarea>
       </div>
     </div>
   </div>

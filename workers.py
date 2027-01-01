@@ -27,6 +27,7 @@ from db import HubDB, utc_now
 from mail_client import AgentMailClient
 from project_ops import (
     AGENTS_META,
+    ENGINE_META,
     build_env,
     get_beads_issues,
     get_beads_ready,
@@ -37,6 +38,87 @@ from project_ops import (
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CODEX_SID_RE = re.compile(r"(?im)^\s*session\s+id\s*:\s*([0-9a-f-]{8,64})\s*$")
+QUOTA_ERROR_RE = re.compile(
+    r"(?i)(hit your usage limit|usage limit|quota exceeded|insufficient_quota|rate limit|too many requests|credit balance is too low|billing hard limit|out of credits|\b429\b|try again at )"
+)
+ERROR_LINE_RE = re.compile(
+    r"(?i)(^\s*error\s*:|usage limit|quota|rate limit|\b401\b|\b403\b|\b429\b|unauthorized|permission|not found|traceback|exception|fatal|failed)"
+)
+
+SLOT_DEFAULTS: dict[str, tuple[str, str]] = {
+    "workbuddy-pm": ("workbuddy", "codebuddy"),
+    "codex-dev": ("codex", "codex"),
+    "antigravity-arch": ("antigravity", "agy"),
+}
+
+
+def get_slot_engine_cfg(settings: dict[str, Any], agent_name: str) -> tuple[str, str, dict[str, Any]]:
+    """Return (slot_key, active_engine, slot_cfg_dict) decoupled from logical seat identity."""
+    slot_key, default_eng = SLOT_DEFAULTS.get(agent_name, ("antigravity", "agy"))
+    cfg = settings.get(slot_key, {}) if isinstance(settings, dict) else {}
+    eng = str(cfg.get("engine") or default_eng).strip().lower()
+    if eng not in ENGINE_META:
+        eng = default_eng
+    return slot_key, eng, cfg
+
+
+def detect_quota_error(text: str) -> str | None:
+    """Detect CLI quota/usage-limit/rate-limit errors and return the cleanest diagnostic line."""
+    if not text:
+        return None
+    for line in reversed(text.splitlines()):
+        clean = line.strip()
+        if clean and QUOTA_ERROR_RE.search(clean):
+            return clean[:320]
+    m = QUOTA_ERROR_RE.search(text)
+    if m:
+        start = max(0, m.start() - 60)
+        return text[start : m.end() + 180].strip().replace("\n", " ")[:320]
+    return None
+
+
+def extract_concise_failure_log(full_log: str, max_chars: int = 6000) -> str:
+    """Prevent multi-megabyte raw CLI stdout dumps from overflowing Agent Mail's 1 MB body limit."""
+    text = (full_log or "").strip()
+    if len(text) <= max_chars:
+        return text
+
+    key_lines: list[str] = []
+    seen: set[str] = set()
+    for line in text.splitlines():
+        s = line.strip()
+        if s and ERROR_LINE_RE.search(s):
+            k = s[:200]
+            if k not in seen:
+                seen.add(k)
+                key_lines.append(s[:300])
+    # Keep the latest 8 unique error lines (most relevant)
+    key_lines = key_lines[-8:]
+
+    tail_budget = max(1800, max_chars - 1600)
+    tail_snippet = text[-tail_budget:].lstrip()
+    parts: list[str] = []
+    if key_lines:
+        parts.append("**关键报错摘录**：\n```text\n" + "\n".join(key_lines) + "\n```")
+    parts.append(
+        f"**日志末尾摘录**（原始输出共 {len(text):,} 字符，已自动截断防止超限；完整终端日志请看右侧「📜 日志」）：\n```text\n{tail_snippet}\n```"
+    )
+    return "\n\n".join(parts)[: max_chars + 400]
+
+
+def decode_scoped_session(raw_sid: str | None, active_engine: str, default_engine: str) -> str | None:
+    """Ensure a saved session ID is only reused by the exact same CLI engine."""
+    if not raw_sid:
+        return None
+    if ":" in raw_sid:
+        eng, sid = raw_sid.split(":", 1)
+        return sid if eng == active_engine and sid else None
+    # Legacy v3.2 unscoped session ID: only valid for the slot's default engine
+    return raw_sid if active_engine == default_engine else None
+
+
+def encode_scoped_session(engine: str, raw_sid: str) -> str:
+    return f"{engine}:{raw_sid}"
 
 
 def strip_ansi(text: str) -> str:
@@ -224,11 +306,13 @@ class WorkerManager:
         settings = project["settings"]
         eligible: list[str] = []
         for a in agents:
-            if a == "workbuddy-pm" and settings["workbuddy"].get("auto_dispatch", True) and resolve_executable("codebuddy"):
-                eligible.append(a)
-            elif a == "codex-dev" and settings["codex"].get("auto_dispatch", True):
-                eligible.append(a)
-            elif a == "antigravity-arch" and settings["antigravity"].get("auto_dispatch", True):
+            _, active_eng, cfg = get_slot_engine_cfg(settings, a)
+            if not cfg.get("auto_dispatch", True):
+                continue
+            primary_bin = ENGINE_META[active_eng]["bin"]
+            fb_eng = str(cfg.get("fallback_engine") or "").strip().lower()
+            fb_bin = ENGINE_META[fb_eng]["bin"] if fb_eng in ENGINE_META else ""
+            if resolve_executable(primary_bin) or (fb_bin and resolve_executable(fb_bin)):
                 eligible.append(a)
 
         use_barrier = bool(settings.get("relay", {}).get("fan_in_barrier", True))
@@ -571,46 +655,61 @@ class WorkerManager:
         resume_sid: str | None,
         tmp_out: Path | None,
         prompt_spill_file: Path | None = None,
+        engine_override: str | None = None,
+        use_default_model: bool = False,
     ) -> tuple[list[str], Path, str | None, str, str | None]:
-        """Return (cmd, cwd, stdin_payload, preview, deterministic_session_id)."""
+        """Return (cmd, cwd, stdin_payload, preview, deterministic_session_id).
+        v3.3: Decouples logical agent seat (cwd/worktree/identity) from CLI engine (codebuddy/codex/agy).
+        """
         settings = project["settings"]
         repo = Path(project["repo_path"])
         wt_cx = Path(project["worktree_codex"])
         wt_ag = Path(project["worktree_antigravity"])
         is_isolated_wt = (wt_cx.resolve() != repo.resolve()) or (wt_ag.resolve() != repo.resolve())
 
-        if agent_name == "workbuddy-pm":
-            cfg = settings["workbuddy"]
+        slot_key, configured_engine, cfg = get_slot_engine_cfg(settings, agent_name)
+        engine = engine_override if (engine_override in ENGINE_META) else configured_engine
+        is_fallback_run = bool(engine_override and engine_override != configured_engine)
+
+        # Logical seat determines working directory and sibling readable worktrees
+        cwd = repo if agent_name == "workbuddy-pm" else (wt_cx if agent_name == "codex-dev" else wt_ag)
+        sibling_dirs: list[Path] = []
+        if is_isolated_wt:
+            for cand in (repo, wt_cx, wt_ag):
+                if cand.exists() and cand.resolve() != cwd.resolve():
+                    sibling_dirs.append(cand)
+
+        model_id = "" if (use_default_model or is_fallback_run) else str(cfg.get("model") or "").strip()
+        effort_val = str(cfg.get("effort") or "high").strip()
+        fallback_tag = "[代班] " if is_fallback_run else ""
+
+        if engine == "codebuddy":
             cb_bin = resolve_executable("codebuddy")
             if not cb_bin:
                 raise RuntimeError("未找到 codebuddy CLI")
-            cwd = repo
             cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cb_bin] if cb_bin.lower().endswith(".ps1") else [cb_bin]
-            perm = cfg.get("permission_mode") or "acceptEdits"
+            perm = str(cfg.get("permission_mode") or ("bypassPermissions" if is_fallback_run else "acceptEdits"))
             cmd += ["-p", "--output-format", "text", "--permission-mode", perm]
             if perm == "bypassPermissions":
                 cmd += ["-y"]
-            if cfg.get("model"):
-                cmd += ["--model", str(cfg["model"]).strip()]
-            if is_isolated_wt:
-                extra_dirs = [str(p) for p in (wt_cx, wt_ag) if p.exists() and p.resolve() != cwd.resolve()]
-                if extra_dirs:
-                    cmd += ["--add-dir", *extra_dirs]
+            if model_id:
+                cmd += ["--model", model_id]
+            if sibling_dirs:
+                cmd += ["--add-dir", *[str(p) for p in sibling_dirs]]
             det_sid: str | None = None
-            if settings.get("relay", {}).get("session_reuse", True):
+            if settings.get("relay", {}).get("session_reuse", True) and not is_fallback_run:
                 det_sid = resume_sid or f"hub-{project['id'][-6:]}-{uuid.uuid4().hex[:8]}"
                 cmd += ["--resume", det_sid, "--resume-create-missing"]
-            preview = f"codebuddy -p {'[resume] ' if resume_sid else ''}--permission-mode {perm}" + (f" --model {cfg['model']}" if cfg.get("model") else "")
+            preview = f"{fallback_tag}codebuddy -p {'[resume] ' if resume_sid else ''}--permission-mode {perm}" + (f" --model {model_id}" if model_id else "")
             return cmd, cwd, prompt, preview, det_sid
 
-        if agent_name == "codex-dev":
-            cfg = settings["codex"]
+        if engine == "codex":
             cx_bin = resolve_executable("codex")
             if not cx_bin:
                 raise RuntimeError("未找到 codex CLI")
-            cwd = wt_cx
             cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cx_bin] if cx_bin.lower().endswith(".ps1") else [cx_bin]
-            sandbox = cfg.get("sandbox") or "workspace-write"
+            raw_sb = cfg.get("sandbox") if isinstance(cfg.get("sandbox"), str) else cfg.get("codex_sandbox")
+            sandbox = str(raw_sb or "workspace-write")
             is_git_repo = (cwd / ".git").exists()
             if resume_sid:
                 cmd += ["exec", "resume"]
@@ -618,67 +717,62 @@ class WorkerManager:
                     cmd += ["--skip-git-repo-check"]
                 if tmp_out:
                     cmd += ["-o", str(tmp_out)]
-                if cfg.get("model"):
-                    cmd += ["-m", str(cfg["model"]).strip()]
-                if cfg.get("effort"):
-                    cmd += ["--effort", str(cfg["effort"]).strip()]
+                if model_id:
+                    cmd += ["-m", model_id]
+                if effort_val:
+                    cmd += ["--effort", effort_val]
                 if sandbox == "danger-full-access":
                     cmd += ["--dangerously-bypass-approvals-and-sandbox"]
                 cmd += [resume_sid, "-"]
-                preview = f"codex exec resume {resume_sid[:8]}" + (f" -m {cfg['model']}" if cfg.get("model") else "")
+                preview = f"{fallback_tag}codex exec resume {resume_sid[:8]}" + (f" -m {model_id}" if model_id else "")
             else:
                 cmd += ["exec", "-C", str(cwd), "--color", "never"]
                 if not is_git_repo:
                     cmd += ["--skip-git-repo-check"]
                 if tmp_out:
                     cmd += ["-o", str(tmp_out)]
-                if is_isolated_wt and repo.exists() and repo.resolve() != cwd.resolve():
-                    cmd += ["--add-dir", str(repo)]
-                if cfg.get("model"):
-                    cmd += ["-m", str(cfg["model"]).strip()]
-                if cfg.get("effort"):
-                    cmd += ["-c", f'model_reasoning_effort="{cfg["effort"]}"']
-                if cfg.get("approve_for_me") and sandbox == "workspace-write":
+                for sd in sibling_dirs:
+                    cmd += ["--add-dir", str(sd)]
+                if model_id:
+                    cmd += ["-m", model_id]
+                if effort_val:
+                    cmd += ["-c", f'model_reasoning_effort="{effort_val}"']
+                if cfg.get("approve_for_me", True) and sandbox == "workspace-write":
                     cmd += ["--approve-for-me"]
                     perm_desc = "--approve-for-me"
                 else:
                     cmd += ["-s", sandbox]
                     perm_desc = f"-s {sandbox}"
                 cmd += ["-"]
-                preview = f"codex exec {perm_desc}" + (f" -m {cfg['model']}" if cfg.get("model") else "") + f" effort={cfg.get('effort')}"
+                preview = f"{fallback_tag}codex exec {perm_desc}" + (f" -m {model_id}" if model_id else "") + f" effort={effort_val}"
             return cmd, cwd, prompt, preview, None
 
-        # antigravity-arch (agy --output-format stream-json for live step visibility + conversation_id capture!)
-        cfg = settings["antigravity"]
+        # engine == "agy" (Antigravity CLI with stream-json live step visibility + conversation_id capture)
         agy_bin = resolve_executable("agy")
         if not agy_bin:
             raise RuntimeError("未找到 agy CLI")
-        cwd = wt_ag
         cmd = [agy_bin, "--output-format", "stream-json"]
-        model_id = str(cfg.get("model") or "").strip()
-        effort_val = str(cfg.get("effort") or "").strip()
         if model_id:
             cmd += ["--model", model_id]
         model_has_effort = any(model_id.endswith(suf) for suf in ("-low", "-medium", "-high", "-xhigh"))
         if effort_val and not model_has_effort:
             cmd += ["--effort", effort_val]
-        mode = cfg.get("mode") or "bypass"
-        if mode == "bypass":
+        mode = str(cfg.get("mode") if slot_key == "antigravity" else (cfg.get("agy_mode") or "bypass"))
+        if mode == "bypass" or is_fallback_run:
             cmd += ["--dangerously-skip-permissions"]
             mode_desc = "--dangerously-skip-permissions"
         else:
             cmd += ["--mode", mode]
             mode_desc = f"--mode {mode}"
-        if cfg.get("sandbox"):
+        agy_sb = bool(cfg.get("sandbox") if isinstance(cfg.get("sandbox"), bool) else cfg.get("agy_sandbox", False))
+        if agy_sb:
             cmd += ["--sandbox"]
         added_dirs: set[str] = set()
-        if is_isolated_wt:
-            for extra in (repo, wt_cx):
-                if extra.exists() and extra.resolve() != cwd.resolve():
-                    k = str(extra.resolve()).lower()
-                    if k not in added_dirs:
-                        added_dirs.add(k)
-                        cmd += ["--add-dir", str(extra)]
+        for extra in sibling_dirs:
+            k = str(extra.resolve()).lower()
+            if k not in added_dirs:
+                added_dirs.add(k)
+                cmd += ["--add-dir", str(extra)]
         if resume_sid:
             cmd += ["--resume", resume_sid]
         if prompt_spill_file is not None:
@@ -693,7 +787,7 @@ class WorkerManager:
             cmd += [f"--print={short_prompt}"]
         else:
             cmd += [f"--print={prompt}"]
-        preview = f"agy {'[resume] ' if resume_sid else ''}{mode_desc}" + (f" --model {model_id}" if model_id else "")
+        preview = f"{fallback_tag}agy {'[resume] ' if resume_sid else ''}{mode_desc}" + (f" --model {model_id}" if model_id else "")
         return cmd, cwd, None, preview, None
 
     def _execute_cli_once(
@@ -705,6 +799,8 @@ class WorkerManager:
         resume_sid: str | None,
         idle_timeout_sec: int,
         max_timeout_sec: int,
+        engine_override: str | None = None,
+        use_default_model: bool = False,
     ) -> dict[str, Any]:
         """Run one CLI process, streaming live logs / stream-json events, returning structured result."""
         run_id = job["run_id"]
@@ -713,19 +809,29 @@ class WorkerManager:
         proc: subprocess.Popen[str] | None = None
         env = build_env(project["repo_path"])
 
+        _, configured_engine, _ = get_slot_engine_cfg(project["settings"], agent_name)
+        active_engine = engine_override if (engine_override in ENGINE_META) else configured_engine
+
         try:
-            if agent_name == "codex-dev":
-                fd, tmp_name = tempfile.mkstemp(prefix="codex-v32-", suffix=".txt")
+            if active_engine == "codex":
+                fd, tmp_name = tempfile.mkstemp(prefix="codex-v33-", suffix=".txt")
                 os.close(fd)
                 tmp_out = Path(tmp_name)
-            elif agent_name == "antigravity-arch" and len(prompt) > 18000:
+            elif active_engine == "agy" and len(prompt) > 18000:
                 fd, tmp_p = tempfile.mkstemp(prefix="agy-prompt-", suffix=".txt")
                 os.close(fd)
                 tmp_prompt = Path(tmp_p)
                 tmp_prompt.write_text(prompt, encoding="utf-8")
 
             cmd, cwd, stdin_payload, preview, det_sid = self._build_cli_command(
-                project, agent_name, prompt, resume_sid, tmp_out, prompt_spill_file=tmp_prompt
+                project,
+                agent_name,
+                prompt,
+                resume_sid,
+                tmp_out,
+                prompt_spill_file=tmp_prompt,
+                engine_override=active_engine,
+                use_default_model=use_default_model,
             )
             with self._lock:
                 job["command_preview"] = preview
@@ -764,7 +870,7 @@ class WorkerManager:
                 assert proc is not None and proc.stdout is not None
                 for raw_line in proc.stdout:
                     clean_ln = strip_ansi(raw_line).rstrip()
-                    if agent_name == "antigravity-arch" and clean_ln.startswith("{"):
+                    if active_engine == "agy" and clean_ln.startswith("{"):
                         try:
                             ev = json.loads(clean_ln)
                             etype = ev.get("event")
@@ -806,8 +912,8 @@ class WorkerManager:
                         except Exception:
                             pass
 
-                    # Normal text line (Codex / CodeBuddy / fallback stderr)
-                    if agent_name == "codex-dev" and not captured_sid[0]:
+                    # Normal text line (Codex / CodeBuddy / Claude / fallback stderr)
+                    if active_engine == "codex" and not captured_sid[0]:
                         m = CODEX_SID_RE.match(clean_ln)
                         if m:
                             captured_sid[0] = m.group(1)
@@ -839,18 +945,22 @@ class WorkerManager:
             rc = proc.returncode
 
             final_reply = ""
-            if agent_name == "antigravity-arch":
+            used_raw_log_fallback = False
+            if active_engine == "agy":
                 final_reply = "\n".join(agy_final_response).strip() or "".join(agy_stream_deltas).strip()
             elif tmp_out and tmp_out.exists():
                 final_reply = strip_ansi(tmp_out.read_text(encoding="utf-8", errors="replace")).strip()
             if not final_reply:
                 final_reply = full_log.strip()
+                used_raw_log_fallback = True
 
             return {
                 "rc": rc,
+                "engine": active_engine,
                 "timeout_kind": timeout_kind,
                 "final_reply": final_reply,
                 "full_log": full_log,
+                "used_raw_log_fallback": used_raw_log_fallback,
                 "session_id": captured_sid[0],
             }
         finally:
@@ -942,22 +1052,50 @@ class WorkerManager:
             thread_msgs = [m for m in all_msgs if (m.get("thread_id") or "room-main") == thread_id]
             max_seen_msg_id = max((int(m.get("id") or 0) for m in thread_msgs), default=0)
 
+            _, primary_engine, slot_cfg = get_slot_engine_cfg(settings, agent_name)
+            _, default_engine = SLOT_DEFAULTS.get(agent_name, ("antigravity", "agy"))
+            fallback_engine = str(slot_cfg.get("fallback_engine") or "").strip().lower()
+            if fallback_engine not in ENGINE_META or fallback_engine == primary_engine:
+                fallback_engine = ""
+
             use_resume = bool(relay_cfg.get("session_reuse", True))
-            saved_session = self.db.get_session(pid, thread_id, agent_name) if use_resume else None
-            resume_sid = saved_session["session_id"] if saved_session else None
+            raw_saved = self.db.get_session(pid, thread_id, agent_name) if use_resume else None
+            resume_sid = decode_scoped_session(raw_saved["session_id"] if raw_saved else None, primary_engine, default_engine)
+            saved_session = raw_saved if resume_sid else None
+
+            # If primary CLI is missing but fallback engine is installed, start directly on fallback
+            active_engine = primary_engine
+            used_fallback_banner: str | None = None
+            if not resolve_executable(ENGINE_META[primary_engine]["bin"]) and fallback_engine and resolve_executable(ENGINE_META[fallback_engine]["bin"]):
+                active_engine = fallback_engine
+                resume_sid = None
+                saved_session = None
+                used_fallback_banner = f"> 🔄 **备用引擎代班**：主引擎 `{primary_engine}` 未安装，本轮已自动改由 `{fallback_engine}` 执行。\n\n"
 
             first_attempt_start = time.time()
             prompt = self._build_prompt(project, agent_name, thread_id, job["instruction"], thread_msgs, resumed_session=saved_session)
-            exec_res = self._execute_cli_once(project, job, agent_name, prompt, resume_sid, idle_timeout_sec, max_timeout_sec)
+            exec_res = self._execute_cli_once(
+                project,
+                job,
+                agent_name,
+                prompt,
+                resume_sid,
+                idle_timeout_sec,
+                max_timeout_sec,
+                engine_override=active_engine,
+                use_default_model=bool(used_fallback_banner),
+            )
 
-            # Transparent auto-fallback if a resumed session expired/failed rapidly or reported session error
+            # 1) Transparent auto-fallback if a resumed session expired/failed rapidly (skip if quota error!)
             with self._lock:
                 was_cancelled = job["status"] == "cancelled"
             first_elapsed = time.time() - first_attempt_start
             low_reply = (exec_res["final_reply"] or "").lower()
+            quota_hit_initial = detect_quota_error((exec_res["final_reply"] or "")[-4000:] + "\n" + (exec_res["full_log"] or "")[-4000:])
             if (
                 not was_cancelled
                 and not exec_res["timeout_kind"]
+                and not quota_hit_initial
                 and resume_sid
                 and exec_res["rc"] != 0
                 and (
@@ -974,9 +1112,50 @@ class WorkerManager:
                     now_retry = time.time()
                     job["started_epoch"] = now_retry
                     job["last_activity_epoch"] = now_retry
-                    job["log_chunks"].append("\n[Hub v3.2.1] 检测到旧会话复用失败，已自动回退为全新会话冷启动重试...\n")
+                    job["log_chunks"].append("\n[Hub v3.3] 检测到旧会话复用失败，已自动回退为全新会话冷启动重试...\n")
                 fresh_prompt = self._build_prompt(project, agent_name, thread_id, job["instruction"], thread_msgs, resumed_session=None)
-                exec_res = self._execute_cli_once(project, job, agent_name, fresh_prompt, None, idle_timeout_sec, max_timeout_sec)
+                exec_res = self._execute_cli_once(
+                    project, job, agent_name, fresh_prompt, None, idle_timeout_sec, max_timeout_sec, engine_override=active_engine
+                )
+
+            # 2) Automatic Quota / Rate-Limit Failover to Fallback Engine (if configured!)
+            with self._lock:
+                was_cancelled = job["status"] == "cancelled"
+            quota_hit = detect_quota_error((exec_res["final_reply"] or "")[-4000:] + "\n" + (exec_res["full_log"] or "")[-4000:])
+            if (
+                not was_cancelled
+                and not exec_res["timeout_kind"]
+                and exec_res["rc"] != 0
+                and quota_hit
+                and fallback_engine
+                and active_engine != fallback_engine
+                and resolve_executable(ENGINE_META[fallback_engine]["bin"])
+            ):
+                with self._lock:
+                    now_fb = time.time()
+                    job["started_epoch"] = now_fb
+                    job["last_activity_epoch"] = now_fb
+                    job["log_chunks"].append(
+                        f"\n[Hub v3.3] 主引擎 `{active_engine}` 触发额度/限流受限（{quota_hit}），自动切换至备用引擎 `{fallback_engine}` 原地顶班执行...\n"
+                    )
+                fresh_prompt = self._build_prompt(project, agent_name, thread_id, job["instruction"], thread_msgs, resumed_session=None)
+                exec_res = self._execute_cli_once(
+                    project,
+                    job,
+                    agent_name,
+                    fresh_prompt,
+                    None,
+                    idle_timeout_sec,
+                    max_timeout_sec,
+                    engine_override=fallback_engine,
+                    use_default_model=True,
+                )
+                used_fallback_banner = (
+                    f"> 🔄 **已触发备用引擎自动顶班**：主引擎 `{active_engine}` 额度/限流受限（`{quota_hit[:160]}`），"
+                    f"本轮已自动由 `{fallback_engine}` 原地接力完成。\n\n"
+                )
+                active_engine = fallback_engine
+                quota_hit = detect_quota_error((exec_res["final_reply"] or "")[-4000:] + "\n" + (exec_res["full_log"] or "")[-4000:]) if exec_res["rc"] != 0 else None
 
             with self._lock:
                 was_cancelled = job["status"] == "cancelled"
@@ -1028,16 +1207,38 @@ class WorkerManager:
             rc = exec_res["rc"]
             final_reply = exec_res["final_reply"]
             if rc != 0 and not final_reply:
-                raise RuntimeError(f"CLI 返回退出码 {rc}")
+                raise RuntimeError(f"CLI ({active_engine}) 返回退出码 {rc}")
             if rc != 0:
-                fail_reason = f"退出码异常 (rc={rc})"
-                final_reply = f"⚠️ CLI 返回退出码 {rc}，输出如下：\n\n{final_reply}"
+                concise_err_body = (
+                    extract_concise_failure_log(exec_res["full_log"], max_chars=6000)
+                    if (exec_res.get("used_raw_log_fallback") or len(final_reply) > 12000)
+                    else final_reply
+                )
+                if quota_hit:
+                    fail_reason = f"主引擎 {active_engine} 额度/限流受限"
+                    alt_engines = [eid for eid, em in ENGINE_META.items() if eid != active_engine and resolve_executable(em["bin"])]
+                    alt_str = " / ".join(f"`{e}`" for e in alt_engines) if alt_engines else "其他可用引擎"
+                    final_reply = (
+                        f"💳 **引擎额度/限流受限（`{active_engine}`，退出码 {rc}）**\n\n"
+                        f"- **原始提示**：`{quota_hit}`\n"
+                        f"- **快速恢复方案**：点顶部 **「⚙️ 角色·模型·权限」**，将该席位的 **执行引擎** 临时切换为 {alt_str}（或配置「备用引擎」实现自动顶班），即可原地无缝继续。\n\n"
+                        f"{concise_err_body}"
+                    )
+                else:
+                    fail_reason = f"退出码异常 ({active_engine}, rc={rc})"
+                    final_reply = f"⚠️ CLI（`{active_engine}`）返回退出码 {rc}：\n\n{concise_err_body}"
+            else:
+                if used_fallback_banner:
+                    final_reply = used_fallback_banner + final_reply
+                if len(final_reply) > 120000:
+                    final_reply = smart_compress_body(final_reply, max_chars=120000)
             if not final_reply:
                 final_reply = "(已完成执行，但未产生文本输出)"
 
-            # Save captured session_id for next turn reuse
-            if rc == 0 and use_resume and exec_res.get("session_id"):
-                self.db.upsert_session(pid, thread_id, agent_name, str(exec_res["session_id"]), last_msg_id=max_seen_msg_id)
+            # Save captured session_id scoped by engine (skip overwriting primary session on automatic fallback turns)
+            if rc == 0 and use_resume and not used_fallback_banner and exec_res.get("session_id"):
+                scoped_sid = encode_scoped_session(active_engine, str(exec_res["session_id"]))
+                self.db.upsert_session(pid, thread_id, agent_name, scoped_sid, last_msg_id=max_seen_msg_id)
 
             reply_to = list(dict.fromkeys(["project-owner"] + [r for r in job["recipients_in_thread"] if r != agent_name]))
             if self.mail:
@@ -1045,25 +1246,28 @@ class WorkerManager:
                     project_key=project["project_key"],
                     sender_name=agent_name,
                     recipients=reply_to,
-                    subject=f"[{thread_id}] {AGENTS_META[agent_name]['label']} 回复",
+                    subject=f"[{thread_id}] {AGENTS_META[agent_name]['label']} {'额度受限' if (rc != 0 and quota_hit) else '回复'}",
                     body_md=final_reply,
                     thread_id=thread_id,
-                    importance="normal",
+                    importance="high" if rc != 0 else "normal",
                     repo_path=project["repo_path"],
                 )
             invalidate_project_caches(pid)
 
+            db_err = None if rc == 0 else (f"额度/限流受限 ({active_engine}): {quota_hit[:140]}" if quota_hit else f"exit code {rc}")
             self.db.update_run(
                 run_id,
                 status="completed" if rc == 0 else "failed",
                 output_tail=final_reply[:400],
                 full_log=exec_res["full_log"][-120000:],
                 final_reply=final_reply[:60000],
-                error=None if rc == 0 else f"exit code {rc}",
+                error=db_err,
                 finished_at=utc_now(),
                 duration_sec=int(time.time() - job["started_epoch"]),
             )
             self._emit(pid, "message_added", {"thread_id": thread_id, "from": agent_name})
+            if rc != 0:
+                self._emit(pid, "thread_interrupted", {"thread_id": thread_id, "reason": db_err or fail_reason})
 
             # v3.2.1 Auto-Relay with multi-wave Fan-In Barrier support
             latest_proj = self.db.get_project(pid)

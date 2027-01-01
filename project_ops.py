@@ -27,6 +27,12 @@ AGENTS_META: dict[str, dict[str, str]] = {
     "antigravity-arch": {"label": "Antigravity", "role": "架构设计 / 联调 / Code Review", "kind": "cli"},
 }
 
+ENGINE_META: dict[str, dict[str, str]] = {
+    "codebuddy": {"id": "codebuddy", "label": "CodeBuddy CLI", "bin": "codebuddy"},
+    "codex": {"id": "codex", "label": "Codex CLI", "bin": "codex"},
+    "agy": {"id": "agy", "label": "Antigravity CLI (agy)", "bin": "agy"},
+}
+
 _MODEL_CACHE_LOCK = threading.Lock()
 _AGY_MODELS_CACHE: list[dict[str, str]] | None = None
 _CB_MODELS_CACHE: list[dict[str, str]] | None = None

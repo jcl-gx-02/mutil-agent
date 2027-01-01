@@ -221,9 +221,19 @@ async function loadMeta(selectProjId = null) {
   const r = await fetch("/api/meta");
   meta = await r.json();
 
-  document.getElementById("wbModel").innerHTML = meta.models.workbuddy.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
-  document.getElementById("cxModel").innerHTML = meta.models.codex.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
-  document.getElementById("agModel").innerHTML = meta.models.antigravity.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
+  const engines = meta.engines || [
+    { id: "codebuddy", label: "CodeBuddy CLI", available: !!meta.cli_available.codebuddy },
+    { id: "codex", label: "Codex CLI", available: !!meta.cli_available.codex },
+    { id: "agy", label: "Antigravity CLI (agy)", available: !!meta.cli_available.agy },
+  ];
+  const engOpts = engines.map(e => `<option value="${escapeHtml(e.id)}">${e.available ? "⚡ " : "○ "}${escapeHtml(e.label)}${e.available ? "" : " (未装)"}</option>`).join("");
+  const fbOpts = `<option value="">备用: 无自动顶班</option>` + engines.map(e => `<option value="${escapeHtml(e.id)}">备用: ${escapeHtml(e.label)}${e.available ? "" : " (未装)"}</option>`).join("");
+  ["wbEngine", "cxEngine", "agEngine"].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = engOpts; });
+  ["wbFallback", "cxFallback", "agFallback"].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = fbOpts; });
+
+  populateSlotModels("wb", "codebuddy", "");
+  populateSlotModels("cx", "codex", "");
+  populateSlotModels("ag", "agy", "");
 
   const presets = meta.role_presets || {};
   const presetOpts = Object.entries(presets).map(([id, p]) => `<option value="${escapeHtml(id)}">${escapeHtml(p.label || id)}</option>`).join("");
@@ -233,9 +243,8 @@ async function loadMeta(selectProjId = null) {
   });
   onCreatePresetChange();
 
-  document.getElementById("wbCliHint").textContent = meta.cli_available.codebuddy
-    ? "✅ codebuddy CLI 已就绪"
-    : "ℹ️ 未检出 codebuddy CLI（使用桌面端 MCP）";
+  const readyList = engines.filter(e => e.available).map(e => e.id).join(" / ");
+  document.getElementById("wbCliHint").textContent = readyList ? `✅ 可用引擎: ${readyList}` : "ℹ️ 未检出本地 CLI";
 
   const pSel = document.getElementById("projectSelect");
   const projects = meta.projects || [];
@@ -329,26 +338,90 @@ function setSelectPreservingValue(elId, val) {
   sel.value = v;
 }
 
+function populateSlotModels(prefix, engine, savedVal) {
+  const sel = document.getElementById(prefix + "Model");
+  if (!sel || !meta || !meta.models) return;
+  const list = meta.models[engine] || meta.models.workbuddy || [{ id: "", label: "默认模型" }];
+  if (sel.dataset.engine !== engine) {
+    sel.innerHTML = list.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
+    sel.dataset.engine = engine;
+  }
+  setSelectPreservingValue(prefix + "Model", savedVal);
+}
+
+function syncSlotEngineUI(prefix, engine) {
+  const isPerm = engine === "codebuddy";
+  const isCodex = engine === "codex";
+  const isAgy = engine === "agy";
+  const show = (id, cond) => { const el = document.getElementById(id); if (el) el.style.display = cond ? "" : "none"; };
+
+  if (prefix === "wb") {
+    show("wbEffort", engine === "codex" || engine === "agy");
+    show("wbPerm", isPerm);
+    show("wbCodexSandbox", isCodex);
+    show("wbAgyMode", isAgy);
+  } else if (prefix === "cx") {
+    show("cxEffort", engine === "codex" || engine === "agy");
+    show("cxSandbox", isCodex);
+    show("cxApproveWrap", isCodex);
+    show("cxPerm", isPerm);
+    show("cxAgyMode", isAgy);
+  } else if (prefix === "ag") {
+    show("agEffort", engine === "codex" || engine === "agy");
+    show("agMode", isAgy);
+    show("agSandboxWrap", isAgy);
+    show("agPerm", isPerm);
+    show("agCodexSandbox", isCodex);
+  }
+}
+
+function onSlotEngineChange(prefix) {
+  const engine = document.getElementById(prefix + "Engine").value;
+  populateSlotModels(prefix, engine, "");
+  syncSlotEngineUI(prefix, engine);
+  saveProjectConfig();
+}
+
 function applySettingsToUI(s) {
   if (!s) return;
+  const wbEng = (s.workbuddy && s.workbuddy.engine) || "codebuddy";
+  const cxEng = (s.codex && s.codex.engine) || "codex";
+  const agEng = (s.antigravity && s.antigravity.engine) || "agy";
+
   if (s.workbuddy) {
     document.getElementById("wbAuto").checked = !!s.workbuddy.auto_dispatch;
-    setSelectPreservingValue("wbModel", s.workbuddy.model);
+    document.getElementById("wbEngine").value = wbEng;
+    document.getElementById("wbFallback").value = s.workbuddy.fallback_engine || "";
+    populateSlotModels("wb", wbEng, s.workbuddy.model);
+    document.getElementById("wbEffort").value = s.workbuddy.effort || "high";
     document.getElementById("wbPerm").value = s.workbuddy.permission_mode || "acceptEdits";
+    document.getElementById("wbCodexSandbox").value = s.workbuddy.codex_sandbox || "workspace-write";
+    document.getElementById("wbAgyMode").value = s.workbuddy.agy_mode || "bypass";
+    syncSlotEngineUI("wb", wbEng);
   }
   if (s.codex) {
     document.getElementById("cxAuto").checked = !!s.codex.auto_dispatch;
-    setSelectPreservingValue("cxModel", s.codex.model);
+    document.getElementById("cxEngine").value = cxEng;
+    document.getElementById("cxFallback").value = s.codex.fallback_engine || "";
+    populateSlotModels("cx", cxEng, s.codex.model);
     document.getElementById("cxEffort").value = s.codex.effort || "high";
     document.getElementById("cxSandbox").value = s.codex.sandbox || "workspace-write";
     document.getElementById("cxApprove").checked = !!s.codex.approve_for_me;
+    document.getElementById("cxPerm").value = s.codex.permission_mode || "acceptEdits";
+    document.getElementById("cxAgyMode").value = s.codex.agy_mode || "bypass";
+    syncSlotEngineUI("cx", cxEng);
   }
   if (s.antigravity) {
     document.getElementById("agAuto").checked = !!s.antigravity.auto_dispatch;
-    setSelectPreservingValue("agModel", s.antigravity.model);
+    document.getElementById("agEngine").value = agEng;
+    document.getElementById("agFallback").value = s.antigravity.fallback_engine || "";
+    populateSlotModels("ag", agEng, s.antigravity.model);
     document.getElementById("agEffort").value = s.antigravity.effort || "high";
     document.getElementById("agMode").value = s.antigravity.mode || "bypass";
     document.getElementById("agSandbox").checked = !!s.antigravity.sandbox;
+    document.getElementById("agPerm").value = s.antigravity.permission_mode || "acceptEdits";
+    document.getElementById("agCodexSandbox").value = s.antigravity.codex_sandbox || "workspace-write";
+    syncSlotEngineUI("ag", agEng);
   }
   if (s.relay) {
     document.getElementById("relayEnabled").checked = !!s.relay.enabled;
@@ -372,9 +445,12 @@ function applySettingsToUI(s) {
     setIfClean("agRoleName", s.roles.antigravity && s.roles.antigravity.display_name);
     setIfClean("agRolePrompt", s.roles.antigravity && s.roles.antigravity.prompt);
 
-    document.getElementById("chipLabelWb").textContent = "WorkBuddy" + (s.roles.workbuddy && s.roles.workbuddy.display_name ? ` · ${s.roles.workbuddy.display_name}` : "");
-    document.getElementById("chipLabelCx").textContent = "Codex" + (s.roles.codex && s.roles.codex.display_name ? ` · ${s.roles.codex.display_name}` : "");
-    document.getElementById("chipLabelAg").textContent = "Antigravity" + (s.roles.antigravity && s.roles.antigravity.display_name ? ` · ${s.roles.antigravity.display_name}` : "");
+    const wbTag = wbEng !== "codebuddy" ? ` [⚡${wbEng}]` : "";
+    const cxTag = cxEng !== "codex" ? ` [⚡${cxEng}]` : "";
+    const agTag = agEng !== "agy" ? ` [⚡${agEng}]` : "";
+    document.getElementById("chipLabelWb").textContent = "WorkBuddy" + (s.roles.workbuddy && s.roles.workbuddy.display_name ? ` · ${s.roles.workbuddy.display_name}` : "") + wbTag;
+    document.getElementById("chipLabelCx").textContent = "Codex" + (s.roles.codex && s.roles.codex.display_name ? ` · ${s.roles.codex.display_name}` : "") + cxTag;
+    document.getElementById("chipLabelAg").textContent = "Antigravity" + (s.roles.antigravity && s.roles.antigravity.display_name ? ` · ${s.roles.antigravity.display_name}` : "") + agTag;
   }
 }
 
@@ -750,22 +826,35 @@ async function saveProjectConfig() {
   const payload = {
     workbuddy: {
       auto_dispatch: document.getElementById("wbAuto").checked,
+      engine: document.getElementById("wbEngine").value || "codebuddy",
+      fallback_engine: document.getElementById("wbFallback").value || "",
       model: document.getElementById("wbModel").value,
+      effort: document.getElementById("wbEffort").value || "high",
       permission_mode: document.getElementById("wbPerm").value,
+      codex_sandbox: document.getElementById("wbCodexSandbox").value || "workspace-write",
+      agy_mode: document.getElementById("wbAgyMode").value || "bypass",
     },
     codex: {
       auto_dispatch: document.getElementById("cxAuto").checked,
+      engine: document.getElementById("cxEngine").value || "codex",
+      fallback_engine: document.getElementById("cxFallback").value || "",
       model: document.getElementById("cxModel").value,
       effort: document.getElementById("cxEffort").value,
       sandbox: document.getElementById("cxSandbox").value,
       approve_for_me: document.getElementById("cxApprove").checked,
+      permission_mode: document.getElementById("cxPerm").value || "acceptEdits",
+      agy_mode: document.getElementById("cxAgyMode").value || "bypass",
     },
     antigravity: {
       auto_dispatch: document.getElementById("agAuto").checked,
+      engine: document.getElementById("agEngine").value || "agy",
+      fallback_engine: document.getElementById("agFallback").value || "",
       model: document.getElementById("agModel").value,
       effort: document.getElementById("agEffort").value,
       mode: document.getElementById("agMode").value,
       sandbox: document.getElementById("agSandbox").checked,
+      permission_mode: document.getElementById("agPerm").value || "acceptEdits",
+      codex_sandbox: document.getElementById("agCodexSandbox").value || "workspace-write",
     },
     relay: {
       enabled: document.getElementById("relayEnabled").checked,
@@ -1197,9 +1286,13 @@ document.getElementById("docSearchInput").addEventListener("input", () => render
 document.getElementById("chatInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChat(); }
 });
-["wbAuto","wbModel","wbPerm","cxAuto","cxModel","cxEffort","cxSandbox","cxApprove","agAuto","agModel","agEffort","agMode","agSandbox","relayEnabled","relaySessionReuse","relayFanIn","relayMaxHops","relayIdleMin","relayMaxMin"].forEach(id => {
-  document.getElementById(id).addEventListener("change", saveProjectConfig);
+["wbAuto","wbFallback","wbModel","wbEffort","wbPerm","wbCodexSandbox","wbAgyMode","cxAuto","cxFallback","cxModel","cxEffort","cxSandbox","cxApprove","cxPerm","cxAgyMode","agAuto","agFallback","agModel","agEffort","agMode","agSandbox","agPerm","agCodexSandbox","relayEnabled","relaySessionReuse","relayFanIn","relayMaxHops","relayIdleMin","relayMaxMin"].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("change", saveProjectConfig);
 });
+document.getElementById("wbEngine").addEventListener("change", () => onSlotEngineChange("wb"));
+document.getElementById("cxEngine").addEventListener("change", () => onSlotEngineChange("cx"));
+document.getElementById("agEngine").addEventListener("change", () => onSlotEngineChange("ag"));
 ["wbRoleName","wbRolePrompt","cxRoleName","cxRolePrompt","agRoleName","agRolePrompt"].forEach(id => {
   const el = document.getElementById(id);
   if (!el) return;

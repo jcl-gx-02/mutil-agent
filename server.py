@@ -27,6 +27,7 @@ from db import HubDB, HUB_ROOT, ROLE_PRESETS, build_roles_from_preset
 from mail_client import AgentMailClient, resolve_token
 from project_ops import (
     AGENTS_META,
+    ENGINE_META,
     bootstrap_new_project,
     detect_worktree_paths,
     get_beads_issues,
@@ -277,22 +278,33 @@ class HubV3Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/meta":
+            cb_models = load_codebuddy_models()
+            cx_models = load_codex_models()
+            ag_models = load_antigravity_models()
+            cli_avail = {
+                "codebuddy": bool(resolve_executable("codebuddy")),
+                "codex": bool(resolve_executable("codex")),
+                "agy": bool(resolve_executable("agy")),
+                "bd": bool(resolve_executable("bd")),
+            }
+            engines_list = [
+                {**meta_item, "available": cli_avail.get(eid, False)}
+                for eid, meta_item in ENGINE_META.items()
+            ]
             self._send_json(
                 {
-                    "version": "3.2.0",
+                    "version": "3.3.0",
                     "agents": AGENTS_META,
                     "role_presets": ROLE_PRESETS,
+                    "engines": engines_list,
                     "models": {
-                        "workbuddy": load_codebuddy_models(),
-                        "codex": load_codex_models(),
-                        "antigravity": load_antigravity_models(),
+                        "workbuddy": cb_models,
+                        "codebuddy": cb_models,
+                        "codex": cx_models,
+                        "antigravity": ag_models,
+                        "agy": ag_models,
                     },
-                    "cli_available": {
-                        "codebuddy": bool(resolve_executable("codebuddy")),
-                        "codex": bool(resolve_executable("codex")),
-                        "agy": bool(resolve_executable("agy")),
-                        "bd": bool(resolve_executable("bd")),
-                    },
+                    "cli_available": cli_avail,
                     "mail_base_url": MAIL.url.split("/mcp")[0],
                     "projects": DB.list_projects(),
                 }
@@ -485,19 +497,28 @@ class HubV3Handler(BaseHTTPRequestHandler):
                         (
                             "workbuddy-pm",
                             old_roles.get("workbuddy") != new_roles.get("workbuddy")
-                            or old_settings.get("workbuddy", {}).get("permission_mode") != updated.get("workbuddy", {}).get("permission_mode"),
+                            or old_settings.get("workbuddy", {}).get("engine") != updated.get("workbuddy", {}).get("engine")
+                            or old_settings.get("workbuddy", {}).get("permission_mode") != updated.get("workbuddy", {}).get("permission_mode")
+                            or old_settings.get("workbuddy", {}).get("codex_sandbox") != updated.get("workbuddy", {}).get("codex_sandbox")
+                            or old_settings.get("workbuddy", {}).get("agy_mode") != updated.get("workbuddy", {}).get("agy_mode"),
                         ),
                         (
                             "codex-dev",
                             old_roles.get("codex") != new_roles.get("codex")
+                            or old_settings.get("codex", {}).get("engine") != updated.get("codex", {}).get("engine")
                             or old_settings.get("codex", {}).get("sandbox") != updated.get("codex", {}).get("sandbox")
-                            or old_settings.get("codex", {}).get("approve_for_me") != updated.get("codex", {}).get("approve_for_me"),
+                            or old_settings.get("codex", {}).get("approve_for_me") != updated.get("codex", {}).get("approve_for_me")
+                            or old_settings.get("codex", {}).get("permission_mode") != updated.get("codex", {}).get("permission_mode")
+                            or old_settings.get("codex", {}).get("agy_mode") != updated.get("codex", {}).get("agy_mode"),
                         ),
                         (
                             "antigravity-arch",
                             old_roles.get("antigravity") != new_roles.get("antigravity")
+                            or old_settings.get("antigravity", {}).get("engine") != updated.get("antigravity", {}).get("engine")
                             or old_settings.get("antigravity", {}).get("mode") != updated.get("antigravity", {}).get("mode")
-                            or old_settings.get("antigravity", {}).get("sandbox") != updated.get("antigravity", {}).get("sandbox"),
+                            or old_settings.get("antigravity", {}).get("sandbox") != updated.get("antigravity", {}).get("sandbox")
+                            or old_settings.get("antigravity", {}).get("permission_mode") != updated.get("antigravity", {}).get("permission_mode")
+                            or old_settings.get("antigravity", {}).get("codex_sandbox") != updated.get("antigravity", {}).get("codex_sandbox"),
                         ),
                     )
                     for ag_id, changed in checks:
