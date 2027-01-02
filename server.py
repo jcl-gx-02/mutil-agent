@@ -219,7 +219,7 @@ class HubV3Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:
-        msg = args[0] if args else ""
+        msg = str(args[0]) if args else ""
         if "/state" in msg or "/events" in msg or "/log" in msg:
             return
         sys.stderr.write(f"[Hub v3] {self.address_string()} - {format % args}\n")
