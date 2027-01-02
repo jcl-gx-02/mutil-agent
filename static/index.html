@@ -79,7 +79,7 @@
           <select id="wbFallback" title="主引擎额度/限流受限时自动顶班的备用引擎"></select>
         </div>
         <div class="cfg-row">
-          <input type="text" id="wbRoleName" placeholder="角色名（如：主方案专家）" />
+          <input type="text" id="wbRoleName" autocomplete="off" placeholder="角色名（如：主方案专家）" />
           <select id="wbModel"></select>
         </div>
         <div class="cfg-row">
@@ -121,7 +121,7 @@
           <select id="cxFallback" title="主引擎额度/限流受限时自动顶班的备用引擎"></select>
         </div>
         <div class="cfg-row">
-          <input type="text" id="cxRoleName" placeholder="角色名（如：红队质疑专家）" />
+          <input type="text" id="cxRoleName" autocomplete="off" placeholder="角色名（如：红队质疑专家）" />
           <select id="cxModel"></select>
         </div>
         <div class="cfg-row">
@@ -163,7 +163,7 @@
           <select id="agFallback" title="主引擎额度/限流受限时自动顶班的备用引擎"></select>
         </div>
         <div class="cfg-row">
-          <input type="text" id="agRoleName" placeholder="角色名（如：综合裁决专家）" />
+          <input type="text" id="agRoleName" autocomplete="off" placeholder="角色名（如：综合裁决专家）" />
           <select id="agModel"></select>
         </div>
         <div class="cfg-row">
@@ -235,7 +235,7 @@
         </div>
         <div style="display:flex; gap:6px; align-items:center;">
           <button id="resetSessionBtn" class="small" onclick="resetThreadSessions()" title="清除本频道已缓存的 CLI 会话，下次唤醒将冷启动全新上下文">🧹 重置会话 (0)</button>
-          <input type="text" id="msgSearchInput" placeholder="🔍 过滤消息..." style="width:145px; padding:3px 7px; font-size:12px;" />
+          <input type="search" id="msgSearchInput" name="hub_msg_filter" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" readonly onfocus="this.removeAttribute('readonly')" placeholder="🔍 过滤消息..." style="width:145px; padding:3px 7px; font-size:12px;" />
           <button class="small" onclick="refreshState(true)">🔄</button>
         </div>
       </div>
@@ -327,7 +327,7 @@
       <!-- Tab 2: Docs Browser -->
       <div id="panelDocs" class="scroll" style="display:none;">
         <div style="display:flex; gap:6px; margin-bottom:8px;">
-          <input type="text" id="docSearchInput" placeholder="🔍 搜索报告/文档 (如 final.md)..." style="flex:1; font-size:12px; padding:4px 7px;" />
+          <input type="search" id="docSearchInput" name="hub_doc_filter" autocomplete="off" readonly onfocus="this.removeAttribute('readonly')" placeholder="🔍 搜索报告/文档 (如 final.md)..." style="flex:1; font-size:12px; padding:4px 7px;" />
           <button class="small" onclick="loadProjectDocs()">🔄</button>
         </div>
         <div id="docsList"></div>
@@ -465,15 +465,15 @@
 
       <div class="field">
         <label>App ID（飞书开放平台 → 凭证与基础信息）</label>
-        <input type="text" id="fsAppId" placeholder="例如：cli_a7xxxxxxxxxxxx" />
+        <input type="text" id="fsAppId" name="feishu_app_id" autocomplete="off" readonly onfocus="this.removeAttribute('readonly')" placeholder="例如：cli_a7xxxxxxxxxxxx" />
       </div>
       <div class="field">
         <label>App Secret（仅存本机 SQLite，绝不上传 GitHub）</label>
-        <input type="password" id="fsAppSecret" placeholder="输入 App Secret" style="background:#0b1222; border:1px solid var(--border); border-radius:7px; padding:5px 8px;" />
+        <input type="password" id="fsAppSecret" name="feishu_app_secret" autocomplete="new-password" readonly onfocus="this.removeAttribute('readonly')" placeholder="输入 App Secret" style="background:#0b1222; border:1px solid var(--border); border-radius:7px; padding:5px 8px;" />
       </div>
       <div class="field">
         <label>授权管理员 open_id（单人安全白名单，留空可在飞书给机器人发 <code>/bind 验证码</code> 自动绑定）</label>
-        <input type="text" id="fsOpenId" placeholder="留空后在飞书私聊机器人发送 /bind <6位验证码> 自动填入" />
+        <input type="text" id="fsOpenId" name="feishu_open_id" autocomplete="off" placeholder="留空后在飞书私聊机器人发送 /bind <6位验证码> 自动填入" />
         <div id="fsBindCodeBox" style="display:none; margin-top:4px; font-size:11.5px; color:#93c5fd; padding:5px 8px; border-radius:6px; background:rgba(59,130,246,.12); border:1px solid rgba(59,130,246,.35);"></div>
       </div>
 

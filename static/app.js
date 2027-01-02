@@ -290,6 +290,8 @@ async function switchProject(projectId) {
   dirtyRoleFields.clear();
   localStorage.setItem("hub_v3_project_id", projectId);
   currentThread = localStorage.getItem(`hub_v3_thread_${projectId}`) || "room-main";
+  const searchEl = document.getElementById("msgSearchInput");
+  if (searchEl) searchEl.value = "";
   lastMsgSignature = "";
   lastAutoSuggestedMsgId = null;
   hideResumeBanner();
@@ -340,6 +342,21 @@ async function refreshState(force = false) {
     const data = await r.json();
     if (reqSeq !== stateReqSeq || reqPid !== currentProjectId || reqTid !== currentThread) return;
     if (!data.ok) return;
+    // Preserve already-loaded messages on transient Agent Mail poll glitches instead of blanking chat history
+    const mailFailed = data.health && (!data.health.agent_mail || !!data.health.mail_error);
+    if (
+      mailFailed &&
+      (!data.messages || !data.messages.length) &&
+      state &&
+      state.project &&
+      state.project.id === reqPid &&
+      Array.isArray(state.messages) &&
+      state.messages.length > 0
+    ) {
+      data.messages = state.messages;
+      data.total_messages = state.total_messages;
+      if (state.channels) data.channels = state.channels;
+    }
     state = data;
     renderAll();
   } catch (e) {
@@ -591,20 +608,28 @@ function renderAll() {
   }).join("");
 
   // Center: Messages
-  const kw = (document.getElementById("msgSearchInput").value || "").trim().toLowerCase();
+  const searchEl = document.getElementById("msgSearchInput");
+  const kw = searchEl && !searchEl.readOnly ? (searchEl.value || "").trim().toLowerCase() : "";
   const rawMsgs = state.messages || [];
   const msgs = kw ? rawMsgs.filter(m => ((m.body_md || "") + " " + (m.subject || "") + " " + (m.from || "")).toLowerCase().includes(kw)) : rawMsgs;
   document.getElementById("currentThreadTitle").textContent = `# ${currentThread}`;
-  document.getElementById("currentThreadCount").textContent = `${msgs.length} 条`;
+  document.getElementById("currentThreadCount").textContent = kw ? `${msgs.length}/${rawMsgs.length} 条` : `${msgs.length} 条`;
 
   const sig = currentProjectId + ":" + currentThread + ":" + kw + ":" + msgs.map(m => m.id).join(",");
   if (sig !== lastMsgSignature) {
     lastMsgSignature = sig;
     const chatList = document.getElementById("chatList");
     if (!msgs.length) {
-      chatList.innerHTML = `<div style="color:var(--muted); text-align:center; padding:48px 14px;">
-        频道 <code>#${escapeHtml(currentThread)}</code> 暂无消息。<br/>勾选下方收件智能体后即可发出第一条协作指令。
-      </div>`;
+      if (kw && rawMsgs.length > 0) {
+        chatList.innerHTML = `<div style="color:var(--muted); text-align:center; padding:48px 14px;">
+          🔍 当前过滤词 <code>${escapeHtml(kw)}</code> 未匹配到消息（本频道共有 ${rawMsgs.length} 条历史记录）。<br/>
+          <button class="small" style="margin-top:10px;" data-action="clear-msg-search">清除过滤词</button>
+        </div>`;
+      } else {
+        chatList.innerHTML = `<div style="color:var(--muted); text-align:center; padding:48px 14px;">
+          频道 <code>#${escapeHtml(currentThread)}</code> 暂无消息。<br/>勾选下方收件智能体后即可发出第一条协作指令。
+        </div>`;
+      }
     } else {
       chatList.innerHTML = msgs.map(m => {
         const sm = senderMeta(m.from);
@@ -918,6 +943,8 @@ async function saveProjectConfig() {
 function selectThread(tid) {
   currentThread = tid;
   localStorage.setItem(`hub_v3_thread_${currentProjectId}`, tid);
+  const searchEl = document.getElementById("msgSearchInput");
+  if (searchEl) searchEl.value = "";
   lastMsgSignature = "";
   lastAutoSuggestedMsgId = null;
   hideResumeBanner();
@@ -1438,14 +1465,26 @@ document.addEventListener("click", (e) => {
     beadAction(target.dataset.id || "", "close");
   } else if (action === "apply-suggestion") {
     applySuggestion(parseInt(target.dataset.idx || "0", 10));
+  } else if (action === "clear-msg-search") {
+    const searchEl = document.getElementById("msgSearchInput");
+    if (searchEl) searchEl.value = "";
+    lastMsgSignature = "";
+    renderAll();
   }
 });
 
 /* Event Bindings */
 document.getElementById("projectSelect").addEventListener("change", (e) => switchProject(e.target.value));
 document.getElementById("toggleCfgBtn").onclick = () => document.getElementById("configStrip").classList.toggle("collapsed");
-document.getElementById("msgSearchInput").addEventListener("input", () => { lastMsgSignature = ""; renderAll(); });
-document.getElementById("docSearchInput").addEventListener("input", () => renderDocsList());
+document.getElementById("msgSearchInput").addEventListener("input", (e) => {
+  if (e.target.readOnly) { e.target.value = ""; return; }
+  lastMsgSignature = "";
+  renderAll();
+});
+document.getElementById("docSearchInput").addEventListener("input", (e) => {
+  if (e.target.readOnly) { e.target.value = ""; return; }
+  renderDocsList();
+});
 document.getElementById("chatInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChat(); }
 });
@@ -1464,6 +1503,11 @@ document.getElementById("agEngine").addEventListener("change", () => onSlotEngin
 });
 
 (async function boot() {
+  // Guard against browser password-manager autofill populating search boxes before user focus
+  ["msgSearchInput", "docSearchInput"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  });
   await loadMeta();
   // Lightweight fallback sync every 6s (SSE handles immediate events)
   setInterval(() => refreshState(false), 6000);
