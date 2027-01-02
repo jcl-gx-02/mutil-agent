@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from db import HubDB, HUB_ROOT, ROLE_PRESETS, build_roles_from_preset
+from feishu_bot import FeishuBridge
 from mail_client import AgentMailClient, resolve_token
 from project_ops import (
     AGENTS_META,
@@ -84,6 +85,8 @@ DB = HubDB()
 MAIL = AgentMailClient()
 EVENTS = EventHub()
 WORKERS = WorkerManager(DB, MAIL, on_event=EVENTS.publish)
+FEISHU = FeishuBridge(DB, MAIL, WORKERS, EVENTS)
+WORKERS.on_notify = FEISHU.notify_event
 
 
 def seed_project_from_env() -> None:
@@ -293,7 +296,7 @@ class HubV3Handler(BaseHTTPRequestHandler):
             ]
             self._send_json(
                 {
-                    "version": "3.3.1",
+                    "version": "3.4.0",
                     "agents": AGENTS_META,
                     "role_presets": ROLE_PRESETS,
                     "engines": engines_list,
@@ -305,10 +308,15 @@ class HubV3Handler(BaseHTTPRequestHandler):
                         "agy": ag_models,
                     },
                     "cli_available": cli_avail,
+                    "feishu": FEISHU.get_public_status(),
                     "mail_base_url": MAIL.url.split("/mcp")[0],
                     "projects": DB.list_projects(),
                 }
             )
+            return
+
+        if path == "/api/feishu/status":
+            self._send_json(FEISHU.get_public_status())
             return
 
         if path == "/api/projects":
@@ -439,6 +447,15 @@ class HubV3Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             self._send_json({"ok": True, "project": proj})
+            return
+
+        if path == "/api/feishu/config":
+            status = FEISHU.update_config(body)
+            self._send_json(status)
+            return
+
+        if path == "/api/feishu/test":
+            self._send_json(FEISHU.send_test_message())
             return
 
         if path == "/api/projects/create":
@@ -686,17 +703,19 @@ class HubV3Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     seed_project_from_env()
+    FEISHU.start_if_configured()
     host = os.environ.get("HUB_HOST", "127.0.0.1")
     port = int(os.environ.get("HUB_PORT", "18800"))
     server = QuietThreadingHTTPServer((host, port), HubV3Handler)
-    print(f"[Agent Hub v3] Listening on http://{host}:{port}", flush=True)
-    print(f"[Agent Hub v3] Database: {DB.db_path}", flush=True)
-    print(f"[Agent Hub v3] Agent Mail: {MAIL.url}", flush=True)
+    print(f"[Agent Hub v3.4] Listening on http://{host}:{port}", flush=True)
+    print(f"[Agent Hub v3.4] Database: {DB.db_path}", flush=True)
+    print(f"[Agent Hub v3.4] Agent Mail: {MAIL.url}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[Agent Hub v3] Shutting down...", flush=True)
+        print("\n[Agent Hub v3.4] Shutting down...", flush=True)
     finally:
+        FEISHU.stop()
         server.server_close()
 
 

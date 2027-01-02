@@ -249,6 +249,12 @@ class HubDB:
                     PRIMARY KEY(project_id, thread_id, agent),
                     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             # Mark any leftover running/queued runs from a previous crash as interrupted
@@ -643,3 +649,29 @@ class HubDB:
                 )
             self._conn.commit()
             return cur.rowcount
+
+    # ---------- Global App Settings (e.g., Feishu remote config stored locally) ----------
+
+    def get_app_setting(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self._conn.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return default
+            try:
+                return json.loads(row["value_json"])
+            except Exception:
+                return default
+
+    def set_app_setting(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False), utc_now()),
+            )
+            self._conn.commit()

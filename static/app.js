@@ -245,6 +245,7 @@ async function loadMeta(selectProjId = null) {
 
   const readyList = engines.filter(e => e.available).map(e => e.id).join(" / ");
   document.getElementById("wbCliHint").textContent = readyList ? `✅ 可用引擎: ${readyList}` : "ℹ️ 未检出本地 CLI";
+  if (meta.feishu) renderFeishuTopBtn(meta.feishu);
 
   const pSel = document.getElementById("projectSelect");
   const projects = meta.projects || [];
@@ -1277,6 +1278,104 @@ async function showDiff(wtName) {
   document.getElementById("diffModal").classList.add("open");
 }
 function closeDiff() { document.getElementById("diffModal").classList.remove("open"); }
+
+/* Feishu Remote Control Modal */
+function renderFeishuTopBtn(fs) {
+  const btn = document.getElementById("feishuBtn");
+  if (!btn || !fs) return;
+  if (fs.connected) {
+    btn.textContent = "📱 飞书 ●";
+    btn.style.borderColor = "rgba(16,185,129,.55)";
+    btn.style.color = "#6ee7b7";
+  } else if (fs.enabled) {
+    btn.textContent = "📱 飞书 (连线中)";
+    btn.style.borderColor = "rgba(245,158,11,.55)";
+    btn.style.color = "#fcd34d";
+  } else {
+    btn.textContent = "📱 飞书";
+    btn.style.borderColor = "";
+    btn.style.color = "";
+  }
+}
+
+async function openFeishuModal() {
+  document.getElementById("feishuModal").classList.add("open");
+  await refreshFeishuStatus(true);
+}
+
+function closeFeishuModal() {
+  document.getElementById("feishuModal").classList.remove("open");
+}
+
+async function refreshFeishuStatus(fillInputs = false) {
+  try {
+    const r = await fetch("/api/feishu/status");
+    const fs = await r.json();
+    renderFeishuTopBtn(fs);
+    const badge = document.getElementById("fsStatusBadge");
+    badge.className = "pill " + (fs.connected ? "ok" : (fs.enabled ? "warn" : ""));
+    badge.textContent = fs.status_text || (fs.connected ? "● 已连接" : "未启用");
+
+    const errBox = document.getElementById("fsErrorBox");
+    if (fs.last_error) {
+      errBox.style.display = "block";
+      errBox.textContent = "最近错误：" + fs.last_error;
+    } else {
+      errBox.style.display = "none";
+    }
+
+    if (fillInputs) {
+      document.getElementById("fsEnabled").checked = !!fs.enabled;
+      document.getElementById("fsAppId").value = fs.app_id || "";
+      const secEl = document.getElementById("fsAppSecret");
+      secEl.value = "";
+      secEl.placeholder = fs.has_secret ? "已安全保存（留空则保持不变）" : "输入 App Secret";
+      document.getElementById("fsOpenId").value = fs.allowed_open_id || "";
+      document.getElementById("fsNotifyInterrupt").checked = fs.notify_on_interrupt !== false;
+      document.getElementById("fsNotifyComplete").checked = fs.notify_on_complete !== false;
+    } else if (fs.allowed_open_id && !document.getElementById("fsOpenId").value) {
+      document.getElementById("fsOpenId").value = fs.allowed_open_id;
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function saveFeishuConfig() {
+  const btn = document.getElementById("fsSaveBtn");
+  btn.disabled = true;
+  btn.textContent = "连接中...";
+  try {
+    const payload = {
+      enabled: document.getElementById("fsEnabled").checked,
+      app_id: document.getElementById("fsAppId").value.trim(),
+      app_secret: document.getElementById("fsAppSecret").value.trim(),
+      allowed_open_id: document.getElementById("fsOpenId").value.trim(),
+      notify_on_interrupt: document.getElementById("fsNotifyInterrupt").checked,
+      notify_on_complete: document.getElementById("fsNotifyComplete").checked,
+    };
+    const r = await fetch("/api/feishu/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    renderFeishuTopBtn(d);
+    document.getElementById("fsAppSecret").value = "";
+    showToast(d.enabled ? "⏳ 配置已保存，正在建立飞书长连接..." : "✅ 已保存并停用飞书连接");
+    setTimeout(() => refreshFeishuStatus(false), 2200);
+    setTimeout(() => refreshFeishuStatus(false), 5000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "💾 保存并连接";
+  }
+}
+
+async function testFeishuPush() {
+  const r = await fetch("/api/feishu/test", { method: "POST" });
+  const d = await r.json();
+  showToast(d.ok ? "✅ 测试卡片已发往你的飞书！" : "❌ " + (d.error || "发送失败"));
+}
 
 /* Event Bindings */
 document.getElementById("projectSelect").addEventListener("change", (e) => switchProject(e.target.value));

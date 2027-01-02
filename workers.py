@@ -209,10 +209,12 @@ class WorkerManager:
         db: HubDB,
         mail: AgentMailClient | None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        on_notify: Callable[[str, str, str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.db = db
         self.mail = mail
         self.on_event = on_event
+        self.on_notify = on_notify
 
         self._lock = threading.RLock()
         self._running: dict[tuple[str, str], dict[str, Any]] = {}
@@ -226,6 +228,15 @@ class WorkerManager:
         if self.on_event:
             try:
                 self.on_event(project_id, {"type": event_type, **data})
+            except Exception:
+                pass
+        if event_type == "thread_interrupted":
+            self._notify(project_id, "interrupted", str(data.get("thread_id") or "room-main"), data)
+
+    def _notify(self, project_id: str, kind: str, thread_id: str, payload: dict[str, Any]) -> None:
+        if self.on_notify:
+            try:
+                self.on_notify(project_id, kind, thread_id, payload)
             except Exception:
                 pass
 
@@ -1332,7 +1343,7 @@ class WorkerManager:
             )
             self._emit(pid, "message_added", {"thread_id": thread_id, "from": agent_name})
             if rc != 0:
-                self._emit(pid, "thread_interrupted", {"thread_id": thread_id, "reason": db_err or fail_reason})
+                self._emit(pid, "thread_interrupted", {"thread_id": thread_id, "agent": agent_name, "reason": db_err or fail_reason})
 
             # v3.2.1 Auto-Relay with multi-wave Fan-In Barrier support
             latest_proj = self.db.get_project(pid)
@@ -1340,6 +1351,7 @@ class WorkerManager:
                 next_targets = parse_relay_targets(final_reply, agent_name)
                 released_batches: list[tuple[list[str], list[str]]] = []
                 had_waves = False
+                still_waiting_wave = False
                 with self._lock:
                     bound_wids = list(job.get("wave_ids") or [])
                     job["wave_ids"] = []
@@ -1362,6 +1374,7 @@ class WorkerManager:
                                 aborted_waves.append(w)
                             self._waves.pop(wid, None)
                         else:
+                            still_waiting_wave = True
                             self._emit(pid, "wave_waiting", {"wave_id": wid, "waiting_for": list(w["pending_agents"])})
 
                 if released_batches:
@@ -1378,6 +1391,18 @@ class WorkerManager:
                     self._trigger_relay_targets(latest_proj, thread_id, peers_str, merged_targets)
                 elif not had_waves and next_targets:
                     self._trigger_relay_targets(latest_proj, thread_id, f"上一环节由 `{agent_name}` ", next_targets)
+                elif not still_waiting_wave and not aborted_waves:
+                    # Natural pipeline completion / human checkpoint (NEXT_HANDOFF: NONE or no relay)
+                    self._notify(
+                        pid,
+                        "completed",
+                        thread_id,
+                        {
+                            "agent": agent_name,
+                            "summary": final_reply,
+                            "duration_sec": int(time.time() - job["started_epoch"]),
+                        },
+                    )
 
         except Exception as e:
             err_str = str(e)

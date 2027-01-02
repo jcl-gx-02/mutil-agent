@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Agent Hub v3.3.1 — 多项目多智能体协作平台</title>
+  <title>Agent Hub v3.4 — 多项目多智能体协作平台</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
     <div class="brand-group">
       <span class="brand-dot"></span>
       <span class="brand-title">Agent Hub</span>
-      <span class="badge">v3.3.1</span>
+      <span class="badge">v3.4</span>
       <select id="projectSelect" class="proj-select" title="切换项目"></select>
       <button class="small primary" onclick="openProjectModal()">+ 项目</button>
     </div>
@@ -51,6 +51,7 @@
       </select>
       <span id="relayCounterPill" class="pill">接力: 0/5</span>
       <button class="danger small" onclick="stopAllProjectWorkers()">⏹️ 急停</button>
+      <button id="feishuBtn" class="small" onclick="openFeishuModal()" title="飞书长连接手机遥控与告警推送">📱 飞书</button>
       <button id="toggleCfgBtn" class="small">⚙️ 角色·模型·权限</button>
       <button id="openRawMailBtn" class="small">📬 /mail</button>
     </div>
@@ -440,6 +441,60 @@
     </div>
     <div id="fileModalMeta" class="mono" style="padding:5px 14px; background:#0d1426; border-bottom:1px solid var(--border); font-size:11px;"></div>
     <div id="fileModalBody" class="file-modal-body"></div>
+  </div>
+</div>
+
+<!-- Feishu Remote Control Config Modal -->
+<div id="feishuModal" class="modal-bg" onclick="if(event.target===this) closeFeishuModal()">
+  <div class="modal sm">
+    <div class="col-header">
+      <span>📱 飞书双向遥控（长连接模式 · 零公网 IP）</span>
+      <button class="small" onclick="closeFeishuModal()">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; border-radius:8px; background:#0b1222; border:1px solid var(--border);">
+        <span id="fsStatusBadge" class="pill">检测中...</span>
+        <button class="small" onclick="refreshFeishuStatus()">🔄 刷新状态</button>
+      </div>
+      <div id="fsErrorBox" style="display:none; color:#fda4af; font-size:11.5px; padding:6px 8px; border-radius:6px; background:rgba(244,63,94,.12); border:1px solid rgba(244,63,94,.35);"></div>
+
+      <label class="switch" style="color:var(--text); font-weight:600;">
+        <input type="checkbox" id="fsEnabled" /> 启用飞书长连接推送与远程指令
+      </label>
+
+      <div class="field">
+        <label>App ID（飞书开放平台 → 凭证与基础信息）</label>
+        <input type="text" id="fsAppId" placeholder="例如：cli_a7xxxxxxxxxxxx" />
+      </div>
+      <div class="field">
+        <label>App Secret（仅存本机 SQLite，绝不上传 GitHub）</label>
+        <input type="password" id="fsAppSecret" placeholder="输入 App Secret" style="background:#0b1222; border:1px solid var(--border); border-radius:7px; padding:5px 8px;" />
+      </div>
+      <div class="field">
+        <label>授权管理员 open_id（单人安全白名单，留空可在飞书给机器人发 /bind 自动绑定）</label>
+        <input type="text" id="fsOpenId" placeholder="留空后在飞书私聊机器人发送 /bind 自动填入" />
+      </div>
+
+      <div style="display:flex; gap:14px; flex-wrap:wrap;">
+        <label class="switch"><input type="checkbox" id="fsNotifyInterrupt" checked /> 中断 / 超时 / 额度 / 达上限告警</label>
+        <label class="switch"><input type="checkbox" id="fsNotifyComplete" checked /> 阶段任务收口完成提醒</label>
+      </div>
+
+      <div style="font-size:11.5px; color:var(--muted); line-height:1.55; background:#0b1222; border:1px solid var(--border); border-radius:8px; padding:8px 10px;">
+        <strong>3 步启用顺序：</strong><br/>
+        1. 填好 <code>App ID</code> + <code>App Secret</code>、勾选启用并点 <strong>保存并连接</strong>（等待上方变为绿色在线）；<br/>
+        2. 回到飞书后台「事件与回调」选 <strong>使用长连接接收事件</strong> 点保存，添加 <code>im.message.receive_v1</code> 并发布版本；<br/>
+        3. 在手机飞书给机器人发 <code>/bind</code> 绑定自己，随后可用 <code>1/2/3</code>、<code>/status</code>、<code>/switch cx agy</code>、<code>/stop</code>、<code>@ag ...</code> 遥控。
+      </div>
+
+      <div style="display:flex; justify-content:space-between; gap:8px; margin-top:4px;">
+        <button onclick="testFeishuPush()">📨 发送测试卡片</button>
+        <div style="display:flex; gap:8px;">
+          <button onclick="closeFeishuModal()">取消</button>
+          <button id="fsSaveBtn" class="primary" onclick="saveFeishuConfig()">💾 保存并连接</button>
+        </div>
+      </div>
+    </div>
   </div>
 </div>
 
