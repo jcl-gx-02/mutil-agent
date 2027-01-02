@@ -16,8 +16,10 @@ import mimetypes
 import os
 import queue
 import secrets
+import signal
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -47,9 +49,10 @@ from project_ops import (
 from workers import ALL_AGENT_IDS, WorkerManager, parse_agent_mentions
 
 STATIC_DIR = HUB_ROOT / "static"
+CONTROL_FILE = HUB_ROOT / "data" / "logs" / "hub-v3.control.json"
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap
 HUB_CSRF_TOKEN = secrets.token_hex(24)
-HUB_VERSION = "3.4.1"
+HUB_VERSION = "3.4.2"
 ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -701,6 +704,22 @@ class HubV3Handler(BaseHTTPRequestHandler):
         if path == "/api/feishu/test":
             self._send_json(FEISHU.send_test_message())
             return
+        if path == "/api/system/shutdown":
+            stopped = WORKERS.stop_all()
+            EVENTS.close_all()
+            FEISHU.stop()
+            DB.checkpoint()
+            self._send_json({"ok": True, "stopped_runs": stopped, "pid": os.getpid()})
+
+            def _deferred_shutdown(srv: Any) -> None:
+                time.sleep(0.15)
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_deferred_shutdown, args=(self.server,), daemon=True).start()
+            return
 
         parts = [p for p in path.split("/") if p]
 
@@ -767,12 +786,44 @@ class HubV3Handler(BaseHTTPRequestHandler):
         self._send_json({"error": "Not found"}, 404)
 
 
+def _write_control_file(port: int) -> None:
+    try:
+        CONTROL_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONTROL_FILE.write_text(
+            json.dumps({"pid": os.getpid(), "port": port, "token": HUB_CSRF_TOKEN}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _remove_control_file() -> None:
+    try:
+        if CONTROL_FILE.exists():
+            CONTROL_FILE.unlink()
+    except Exception:
+        pass
+
+
 def main() -> None:
     seed_project_from_env()
     FEISHU.start_if_configured()
     host = os.environ.get("HUB_HOST", "127.0.0.1")
     port = int(os.environ.get("HUB_PORT", "18800"))
     server = QuietThreadingHTTPServer((host, port), HubV3Handler)
+    _write_control_file(port)
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_sig)
+            except Exception:
+                pass
+
     print(f"[Agent Hub v{HUB_VERSION}] Listening on http://{host}:{port}", flush=True)
     print(f"[Agent Hub v{HUB_VERSION}] Database: {DB.db_path}", flush=True)
     print(f"[Agent Hub v{HUB_VERSION}] Agent Mail: {MAIL.url}", flush=True)
@@ -784,6 +835,8 @@ def main() -> None:
         WORKERS.stop_all()
         EVENTS.close_all()
         FEISHU.stop()
+        DB.checkpoint()
+        _remove_control_file()
         server.server_close()
 
 

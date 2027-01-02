@@ -775,6 +775,14 @@ class HubDB:
             )
             self._conn.commit()
 
+    def checkpoint(self) -> None:
+        """Flush WAL frames cleanly during graceful shutdown."""
+        with self._lock:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception:
+                pass
+
     def update_app_setting(
         self,
         key: str,

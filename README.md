@@ -83,10 +83,14 @@ flowchart LR
 - 飞书手机遥控采用「单人管理员白名单 + 电脑端一次性 6 位安全绑定码（`/bind <验证码>`）」双重防护，避免同租户他人抢注。
 - 运行时数据库 `data/hub.db` 与 `data/.agent-mail.token` 均在 `.gitignore` 中忽略。
 
-## 运行测试
+## 运行测试与质量门禁
 
 ```powershell
+# 仅运行零外部依赖单元测试
 python -m unittest discover -s tests -v
+
+# 运行完整本地质量门禁（单测 + JS 语法 + Ruff + Mypy + Bandit；可加 -WithOCR 联动阿里 Open Code Review）
+powershell -ExecutionPolicy Bypass -File .\scripts\check.ps1
 ```
 
 ---
@@ -109,9 +113,12 @@ python -m unittest discover -s tests -v
 │   └── app.js                 # GFM 渲染器、事件委托防 XSS、文件预览器、SSE 客户端与交互逻辑
 ├── scripts/
 │   ├── start-agent-mail.ps1   # Agent Mail 服务启动脚本（含首次自动生成 Token）
-│   ├── start-hub-v3.ps1       # 一键启动脚本（支持后台守护与自动拉起浏览器）
+│   ├── start-hub-v3.ps1       # 一键启动脚本（健康探测轮询、后台守护与自动拉起浏览器）
 │   ├── start-hub.bat          # Windows 双击启动入口
-│   └── stop-hub.bat           # Windows 一键停止入口
+│   ├── stop-hub.ps1           # 优雅停机脚本（先经 /api/system/shutdown 清理子 CLI 进程树与 WAL）
+│   ├── stop-hub.bat           # Windows 一键优雅停止入口
+│   └── check.ps1              # 本地全套代码质量与安全门禁脚本
+├── .github/workflows/ci.yml   # GitHub Actions CI（单测 + Ruff + Mypy + Bandit + JS 校验）
 ├── LICENSE                    # MIT License
 └── README.md
 ```

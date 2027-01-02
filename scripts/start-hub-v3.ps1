@@ -39,7 +39,16 @@ if (-not $mailAlive) {
             -WindowStyle Hidden `
             -RedirectStandardOutput (Join-Path $logDir "agent-mail.out.log") `
             -RedirectStandardError (Join-Path $logDir "agent-mail.err.log") | Out-Null
-        Start-Sleep -Seconds 4
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 500
+            try {
+                $chkMail = Invoke-WebRequest -Uri "http://127.0.0.1:8765/health/liveness" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+                if ($chkMail.StatusCode -eq 200) {
+                    Write-Host "[Agent Hub v3] Agent Mail (:8765) is now online." -ForegroundColor Green
+                    break
+                }
+            } catch {}
+        }
     } else {
         Write-Warning "Agent Mail is offline and no startup script was found. Please start 'am serve-http' manually."
     }
@@ -91,11 +100,9 @@ if ($Background) {
 
 if ($OpenUI) {
     $url = "http://127.0.0.1:$Port"
-    Start-Job -ScriptBlock {
-        param($u)
-        Start-Sleep -Seconds 2
-        Start-Process $u
-    } -ArgumentList $url | Out-Null
+    Start-Process -FilePath "powershell.exe" `
+        -ArgumentList "-NoProfile","-WindowStyle","Hidden","-Command","Start-Sleep -Seconds 2; Start-Process '$url'" `
+        -WindowStyle Hidden | Out-Null
 }
 
 Write-Host "[Agent Hub v3] Starting at http://127.0.0.1:$Port" -ForegroundColor Cyan

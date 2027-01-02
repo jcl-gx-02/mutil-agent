@@ -1,0 +1,43 @@
+name: CI Quality Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install static analysis tools
+        run: python -m pip install --upgrade ruff mypy bandit
+
+      - name: Run zero-dependency unit & security integration tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check frontend JavaScript syntax
+        run: node --check static/app.js
+
+      - name: Run Ruff high-signal defect checks
+        run: ruff check --select F,B,S,ASYNC,PLW,RUF059,SIM110,SIM118 --ignore S603,S110,S101,S608,S310,S607,S104 db.py mail_client.py project_ops.py workers.py feishu_bot.py server.py
+
+      - name: Run Mypy static type check
+        run: mypy --ignore-missing-imports db.py mail_client.py project_ops.py workers.py feishu_bot.py server.py tests/test_hub_core.py
+
+      - name: Run Bandit security scan
+        # B608/B310/B104 have verified guards (allowlisted SQL cols, HTTP scheme check, explicit non-wildcard host filter)
+        run: bandit -r db.py mail_client.py project_ops.py workers.py feishu_bot.py server.py -ll -s B608,B310,B104

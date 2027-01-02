@@ -1,4 +1,4 @@
-/* Agent Hub v3.4.1 Frontend Controller */
+/* Agent Hub v3.4.2 Frontend Controller */
 
 const HUB_TOKEN = ((document.querySelector('meta[name="hub-token"]') || {}).content || "").trim();
 
@@ -9,6 +9,15 @@ let state = null;
 let beadFilter = "all";
 let taskThreadsOpen = false;
 let lastMsgSignature = "";
+let renderSigs = {
+  groups: "",
+  tasks: "",
+  roster: "",
+  activeBanner: "",
+  worktrees: "",
+  runs: "",
+  beads: "",
+};
 let sseSource = null;
 let logPollTimer = null;
 let viewingRunId = null;
@@ -20,11 +29,38 @@ let stateReqSeq = 0;
 let sseDebounceTimer = null;
 const dirtyRoleFields = new Set();
 
+function resetRenderSignatures() {
+  lastMsgSignature = "";
+  renderSigs = {
+    groups: "",
+    tasks: "",
+    roster: "",
+    activeBanner: "",
+    worktrees: "",
+    runs: "",
+    beads: "",
+  };
+}
+
 function showToast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.classList.add("show");
   setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+async function apiGet(url) {
+  const r = await fetch(url, { cache: "no-store" });
+  let data = {};
+  try {
+    data = await r.json();
+  } catch {
+    data = { ok: false, error: `HTTP ${r.status}` };
+  }
+  if (!r.ok && !data.error) {
+    data.error = `请求失败 (HTTP ${r.status})`;
+  }
+  return data;
 }
 
 async function apiPost(url, payload = null) {
@@ -239,8 +275,16 @@ function copyCodeBlock(btn) {
 /* ---------- Init & Project Switching ---------- */
 
 async function loadMeta(selectProjId = null) {
-  const r = await fetch("/api/meta");
-  meta = await r.json();
+  try {
+    meta = await apiGet("/api/meta");
+    if (!meta || !meta.agents) {
+      showToast("❌ 加载元信息失败: " + ((meta && meta.error) || "服务未响应"));
+      return;
+    }
+  } catch (e) {
+    showToast("❌ 无法连接 Agent Hub 服务: " + String(e));
+    return;
+  }
 
   const engines = meta.engines || [
     { id: "codebuddy", label: "CodeBuddy CLI", available: !!meta.cli_available.codebuddy },
@@ -292,7 +336,7 @@ async function switchProject(projectId) {
   currentThread = localStorage.getItem(`hub_v3_thread_${projectId}`) || "room-main";
   const searchEl = document.getElementById("msgSearchInput");
   if (searchEl) searchEl.value = "";
-  lastMsgSignature = "";
+  resetRenderSignatures();
   lastAutoSuggestedMsgId = null;
   hideResumeBanner();
   connectSSE(projectId);
@@ -552,60 +596,73 @@ function renderAll() {
       : "本频道暂无缓存会话";
   }
 
-  // Left Sidebar: Group Channels vs Collapsible Task Threads
+  // Left Sidebar: Group Channels vs Collapsible Task Threads (incremental DOM update)
   const groups = (state.channels && state.channels.groups) || [];
   const tasks = (state.channels && state.channels.tasks) || [];
   document.getElementById("groupCountBadge").textContent = String(groups.length);
   document.getElementById("taskCountBadge").textContent = String(tasks.length);
 
-  document.getElementById("groupChannelList").innerHTML = groups.map(c => `
-    <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" data-action="select-thread" data-thread="${escapeHtml(c.thread_id)}">
-      <span class="channel-name"># ${escapeHtml(c.title || c.thread_id)}</span>
-      <span class="badge">${c.count}</span>
-    </div>
-  `).join("");
-
-  document.getElementById("taskThreadList").innerHTML = tasks.length ? tasks.map(c => {
-    const dotCls = c.task_status === "closed" ? "dot-closed" : (c.task_status === "in_progress" ? "dot-prog" : "dot-open");
-    return `
-      <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" data-action="select-thread" data-thread="${escapeHtml(c.thread_id)}" title="${escapeHtml(c.title)}">
-        <span class="dot-sm ${dotCls}"></span>
-        <span class="channel-name">${escapeHtml(c.thread_id)}</span>
+  const groupsSig = currentThread + "|" + groups.map(c => `${c.thread_id}:${c.title}:${c.count}`).join(",");
+  if (groupsSig !== renderSigs.groups) {
+    renderSigs.groups = groupsSig;
+    document.getElementById("groupChannelList").innerHTML = groups.map(c => `
+      <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" data-action="select-thread" data-thread="${escapeHtml(c.thread_id)}">
+        <span class="channel-name"># ${escapeHtml(c.title || c.thread_id)}</span>
         <span class="badge">${c.count}</span>
       </div>
-    `;
-  }).join("") : `<div style="font-size:11.5px; color:var(--muted); padding:4px 8px;">暂无任务归档线程</div>`;
+    `).join("");
+  }
 
-  // Roster + Individual Queued Items
+  const tasksSig = currentThread + "|" + tasks.map(c => `${c.thread_id}:${c.task_status}:${c.count}:${c.title}`).join(",");
+  if (tasksSig !== renderSigs.tasks) {
+    renderSigs.tasks = tasksSig;
+    document.getElementById("taskThreadList").innerHTML = tasks.length ? tasks.map(c => {
+      const dotCls = c.task_status === "closed" ? "dot-closed" : (c.task_status === "in_progress" ? "dot-prog" : "dot-open");
+      return `
+        <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" data-action="select-thread" data-thread="${escapeHtml(c.thread_id)}" title="${escapeHtml(c.title)}">
+          <span class="dot-sm ${dotCls}"></span>
+          <span class="channel-name">${escapeHtml(c.thread_id)}</span>
+          <span class="badge">${c.count}</span>
+        </div>
+      `;
+    }).join("") : `<div style="font-size:11.5px; color:var(--muted); padding:4px 8px;">暂无任务归档线程</div>`;
+  }
+
+  // Roster + Individual Queued Items (incremental DOM update)
   const runsByAgent = { "workbuddy-pm": [], "codex-dev": [], "antigravity-arch": [] };
   for (const r of state.active_runs || []) {
     if (runsByAgent[r.agent]) runsByAgent[r.agent].push(r);
   }
-  document.getElementById("rosterList").innerHTML = ["workbuddy-pm", "codex-dev", "antigravity-arch"].map(k => {
-    const sm = senderMeta(k);
-    const list = runsByAgent[k] || [];
-    const running = list.find(x => x.status === "running");
-    const queued = list.filter(x => x.status === "queued");
-    return `
-      <div class="roster-card">
-        <div class="roster-top">
-          <span class="msg-sender ${sm.cls}"><span class="dot-sm ${running ? "status-run" : "status-idle"}"></span> ${sm.label}</span>
-          <span class="badge">${running ? `运行 ${running.elapsed_sec}s` : (queued.length ? `排队 ${queued.length}` : "空闲")}</span>
-        </div>
-        ${list.map(r => `
-          <div class="queue-chip">
-            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer;" data-action="open-log" data-run="${escapeHtml(r.run_id)}" title="点击查看实时日志">
-              ${r.status === "running" ? "▶" : "⏳"} #${escapeHtml(r.thread_id)} ${r.coalesced_count > 1 ? `(合并×${r.coalesced_count})` : ""}
-            </span>
-            <span style="display:flex; gap:4px; flex-shrink:0;">
-              <button class="small" style="padding:1px 5px;" data-action="open-log" data-run="${escapeHtml(r.run_id)}">日志</button>
-              <button class="danger small" style="padding:1px 5px;" data-action="cancel-run" data-run="${escapeHtml(r.run_id)}">${r.status === "queued" ? "移出" : "停"}</button>
-            </span>
+  const roleNamesSig = ["workbuddy-pm", "codex-dev", "antigravity-arch"].map(k => senderMeta(k).label).join("|");
+  const rosterSig = roleNamesSig + "||" + (state.active_runs || []).map(r => `${r.run_id}:${r.agent}:${r.status}:${r.thread_id}:${r.elapsed_sec}:${r.coalesced_count}`).join(",");
+  if (rosterSig !== renderSigs.roster) {
+    renderSigs.roster = rosterSig;
+    document.getElementById("rosterList").innerHTML = ["workbuddy-pm", "codex-dev", "antigravity-arch"].map(k => {
+      const sm = senderMeta(k);
+      const list = runsByAgent[k] || [];
+      const running = list.find(x => x.status === "running");
+      const queued = list.filter(x => x.status === "queued");
+      return `
+        <div class="roster-card">
+          <div class="roster-top">
+            <span class="msg-sender ${sm.cls}"><span class="dot-sm ${running ? "status-run" : "status-idle"}"></span> ${sm.label}</span>
+            <span class="badge">${running ? `运行 ${running.elapsed_sec}s` : (queued.length ? `排队 ${queued.length}` : "空闲")}</span>
           </div>
-        `).join("")}
-      </div>
-    `;
-  }).join("");
+          ${list.map(r => `
+            <div class="queue-chip">
+              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer;" data-action="open-log" data-run="${escapeHtml(r.run_id)}" title="点击查看实时日志">
+                ${r.status === "running" ? "▶" : "⏳"} #${escapeHtml(r.thread_id)} ${r.coalesced_count > 1 ? `(合并×${r.coalesced_count})` : ""}
+              </span>
+              <span style="display:flex; gap:4px; flex-shrink:0;">
+                <button class="small" style="padding:1px 5px;" data-action="open-log" data-run="${escapeHtml(r.run_id)}">日志</button>
+                <button class="danger small" style="padding:1px 5px;" data-action="cancel-run" data-run="${escapeHtml(r.run_id)}">${r.status === "queued" ? "移出" : "停"}</button>
+              </span>
+            </div>
+          `).join("")}
+        </div>
+      `;
+    }).join("");
+  }
 
   // Center: Messages
   const searchEl = document.getElementById("msgSearchInput");
@@ -659,66 +716,80 @@ function renderAll() {
     }
   }
 
-  // Active Runs Banner (for current thread)
+  // Active Runs Banner (for current thread, incremental DOM update)
   const banner = document.getElementById("activeBanner");
   const activeHere = (state.active_runs || []).filter(r => r.thread_id === currentThread);
-  if (activeHere.length) {
-    banner.style.display = "flex";
-    banner.innerHTML = activeHere.map(r => `
-      <div style="display:flex; flex-direction:column; gap:4px;">
-        <div class="active-item">
-          <span>${r.status === "running" ? "▶" : "⏳"} <strong>${escapeHtml(r.agent)}</strong>${r.resumed ? ' <span class="badge" style="color:#a5b4fc; border-color:rgba(99,102,241,.5);">续聊</span>' : ""}（${r.status === "running" ? `运行 ${r.elapsed_sec}s · 静默 ${r.idle_sec}s` : "排队等待"}）<span class="mono">${escapeHtml(r.command_preview || "")}</span></span>
-          <span style="display:flex; gap:5px;">
-            <button class="small" data-action="open-log" data-run="${escapeHtml(r.run_id)}">📜 实时日志</button>
-            <button class="danger small" data-action="cancel-run" data-run="${escapeHtml(r.run_id)}">${r.status === "queued" ? "移出队列" : "停止"}</button>
-          </span>
+  const activeSig = activeHere.map(r => `${r.run_id}:${r.status}:${r.elapsed_sec}:${r.idle_sec}:${r.resumed}:${r.output_tail || ""}`).join("||");
+  if (activeSig !== renderSigs.activeBanner) {
+    renderSigs.activeBanner = activeSig;
+    if (activeHere.length) {
+      banner.style.display = "flex";
+      banner.innerHTML = activeHere.map(r => `
+        <div style="display:flex; flex-direction:column; gap:4px;">
+          <div class="active-item">
+            <span>${r.status === "running" ? "▶" : "⏳"} <strong>${escapeHtml(r.agent)}</strong>${r.resumed ? ' <span class="badge" style="color:#a5b4fc; border-color:rgba(99,102,241,.5);">续聊</span>' : ""}（${r.status === "running" ? `运行 ${r.elapsed_sec}s · 静默 ${r.idle_sec}s` : "排队等待"}）<span class="mono">${escapeHtml(r.command_preview || "")}</span></span>
+            <span style="display:flex; gap:5px;">
+              <button class="small" data-action="open-log" data-run="${escapeHtml(r.run_id)}">📜 实时日志</button>
+              <button class="danger small" data-action="cancel-run" data-run="${escapeHtml(r.run_id)}">${r.status === "queued" ? "移出队列" : "停止"}</button>
+            </span>
+          </div>
+          ${r.output_tail ? `<div class="mono" style="background:#070b16; padding:5px 8px; border-radius:6px; white-space:pre-wrap; max-height:76px; overflow:hidden; font-size:11px;">${escapeHtml(r.output_tail)}</div>` : ""}
         </div>
-        ${r.output_tail ? `<div class="mono" style="background:#070b16; padding:5px 8px; border-radius:6px; white-space:pre-wrap; max-height:76px; overflow:hidden; font-size:11px;">${escapeHtml(r.output_tail)}</div>` : ""}
-      </div>
-    `).join("");
-  } else {
-    banner.style.display = "none";
+      `).join("");
+    } else {
+      banner.style.display = "none";
+      banner.innerHTML = "";
+    }
   }
 
   // Right Tab 1: Beads
   renderBeads();
 
-  // Right Tab 2: Worktrees
-  document.getElementById("worktreeList").innerHTML = (state.worktrees || []).map(w => `
-    <div class="card">
-      <div class="card-title">
-        <span>🌿 ${escapeHtml(w.name)} (${escapeHtml(w.branch || "?")})</span>
-        <span class="badge">${w.dirty_count || 0} 处变更</span>
-      </div>
-      <div class="mono" style="margin-top:3px; word-break:break-all;">${escapeHtml(w.path)}</div>
-      ${(w.dirty_files || []).length
-        ? `<pre style="margin:6px 0; padding:6px; background:#070b16; border-radius:6px; font-size:11px; overflow:auto; max-height:110px;">${escapeHtml(w.dirty_files.join("\n"))}</pre>`
-        : `<div style="color:#6ee7b7; font-size:11.5px; margin-top:5px;">工作区干净</div>`}
-      <div style="margin-top:5px; font-size:11px; color:var(--muted);">${(w.recent_commits || []).map(c => escapeHtml(c)).join("<br/>")}</div>
-      <div class="card-actions">
-        <button class="small" data-action="show-diff" data-wt="${escapeHtml(w.name)}">🔍 查看 Diff</button>
-      </div>
-    </div>
-  `).join("");
-
-  // Right Tab 3: Runs History
-  const runs = state.recent_runs || [];
-  document.getElementById("runsHistoryList").innerHTML = runs.length ? runs.map(r => {
-    const cls = r.status === "completed" ? "tag-closed" : (r.status === "running" ? "tag-prog" : (r.status === "queued" ? "tag-open" : "tag-fail"));
-    return `
+  // Right Tab 2: Worktrees (incremental DOM update)
+  const wts = state.worktrees || [];
+  const wtSig = wts.map(w => `${w.name}:${w.branch}:${w.dirty_count}:${(w.dirty_files || []).join(";")}:${(w.recent_commits || [])[0] || ""}`).join("||");
+  if (wtSig !== renderSigs.worktrees) {
+    renderSigs.worktrees = wtSig;
+    document.getElementById("worktreeList").innerHTML = wts.map(w => `
       <div class="card">
         <div class="card-title">
-          <span>${escapeHtml(r.agent)} · <span class="mono">#${escapeHtml(r.thread_id)}</span></span>
-          <span class="tag ${cls}">${escapeHtml(r.status)} ${r.duration_sec ? r.duration_sec + "s" : ""}</span>
+          <span>🌿 ${escapeHtml(w.name)} (${escapeHtml(w.branch || "?")})</span>
+          <span class="badge">${w.dirty_count || 0} 处变更</span>
         </div>
-        <div class="mono" style="margin-top:3px;">${formatTime(r.started_at)} · ${r.trigger_source === "relay" ? `自动接力 #${r.relay_hop}` : "人工触发"}</div>
-        ${r.error ? `<div style="color:#fda4af; font-size:11.5px; margin-top:4px;">${escapeHtml(r.error)}</div>` : ""}
+        <div class="mono" style="margin-top:3px; word-break:break-all;">${escapeHtml(w.path)}</div>
+        ${(w.dirty_files || []).length
+          ? `<pre style="margin:6px 0; padding:6px; background:#070b16; border-radius:6px; font-size:11px; overflow:auto; max-height:110px;">${escapeHtml(w.dirty_files.join("\n"))}</pre>`
+          : `<div style="color:#6ee7b7; font-size:11.5px; margin-top:5px;">工作区干净</div>`}
+        <div style="margin-top:5px; font-size:11px; color:var(--muted);">${(w.recent_commits || []).map(c => escapeHtml(c)).join("<br/>")}</div>
         <div class="card-actions">
-          <button class="small" data-action="open-log" data-run="${escapeHtml(r.run_id)}">📜 查看完整日志</button>
+          <button class="small" data-action="show-diff" data-wt="${escapeHtml(w.name)}">🔍 查看 Diff</button>
         </div>
       </div>
-    `;
-  }).join("") : `<div style="color:var(--muted); text-align:center; padding:24px;">暂无历史运行日志</div>`;
+    `).join("");
+  }
+
+  // Right Tab 3: Runs History (incremental DOM update)
+  const runs = state.recent_runs || [];
+  const runsSig = runs.map(r => `${r.run_id}:${r.status}:${r.duration_sec}:${r.error || ""}`).join(",");
+  if (runsSig !== renderSigs.runs) {
+    renderSigs.runs = runsSig;
+    document.getElementById("runsHistoryList").innerHTML = runs.length ? runs.map(r => {
+      const cls = r.status === "completed" ? "tag-closed" : (r.status === "running" ? "tag-prog" : (r.status === "queued" ? "tag-open" : "tag-fail"));
+      return `
+        <div class="card">
+          <div class="card-title">
+            <span>${escapeHtml(r.agent)} · <span class="mono">#${escapeHtml(r.thread_id)}</span></span>
+            <span class="tag ${cls}">${escapeHtml(r.status)} ${r.duration_sec ? r.duration_sec + "s" : ""}</span>
+          </div>
+          <div class="mono" style="margin-top:3px;">${formatTime(r.started_at)} · ${r.trigger_source === "relay" ? `自动接力 #${r.relay_hop}` : "人工触发"}</div>
+          ${r.error ? `<div style="color:#fda4af; font-size:11.5px; margin-top:4px;">${escapeHtml(r.error)}</div>` : ""}
+          <div class="card-actions">
+            <button class="small" data-action="open-log" data-run="${escapeHtml(r.run_id)}">📜 查看完整日志</button>
+          </div>
+        </div>
+      `;
+    }).join("") : `<div style="color:var(--muted); text-align:center; padding:24px;">暂无历史运行日志</div>`;
+  }
 }
 
 function renderBeads() {
@@ -729,6 +800,9 @@ function renderBeads() {
   document.getElementById("beadsProgressFill").style.width = `${pct}%`;
 
   const filtered = beadFilter === "all" ? all : all.filter(b => b.status === beadFilter);
+  const beadsSig = beadFilter + "|" + filtered.map(b => `${b.id}:${b.status}:${b.assignee || ""}:${(b.labels || []).join(".")}:${b.title || ""}`).join("||");
+  if (beadsSig === renderSigs.beads) return;
+  renderSigs.beads = beadsSig;
   document.getElementById("beadsList").innerHTML = filtered.length ? filtered.map(b => {
     const st = b.status || "open";
     const cls = st === "closed" ? "tag-closed" : (st === "in_progress" ? "tag-prog" : "tag-open");
@@ -1079,8 +1153,7 @@ function switchTab(tab) {
 async function loadProjectDocs() {
   if (!currentProjectId) return;
   try {
-    const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/files`);
-    const d = await r.json();
+    const d = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/files`);
     if (d.ok) {
       projectDocsCache = d.files || [];
       renderDocsList();
@@ -1299,18 +1372,21 @@ async function openLogModal(runId) {
 
 async function fetchLogModal() {
   if (!viewingRunId) return;
-  const r = await fetch(`/api/runs/${encodeURIComponent(viewingRunId)}/log`);
-  const d = await r.json();
-  if (!d.ok) return;
-  const run = d.run;
-  document.getElementById("logModalTitle").textContent = `📜 ${run.agent} · #${run.thread_id} · ${run.status} (${run.run_id})`;
-  const body = document.getElementById("logModalBody");
-  const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
-  body.textContent = (run.command_preview ? `$ ${run.command_preview}\n${"=".repeat(60)}\n` : "") + (run.full_log || run.output_tail || "(暂无输出)");
-  if (atBottom) body.scrollTop = body.scrollHeight;
-  if (run.status !== "running" && run.status !== "queued" && logPollTimer) {
-    clearInterval(logPollTimer);
-    logPollTimer = null;
+  try {
+    const d = await apiGet(`/api/runs/${encodeURIComponent(viewingRunId)}/log`);
+    if (!d.ok) return;
+    const run = d.run;
+    document.getElementById("logModalTitle").textContent = `📜 ${run.agent} · #${run.thread_id} · ${run.status} (${run.run_id})`;
+    const body = document.getElementById("logModalBody");
+    const atBottom = (body.scrollHeight - body.scrollTop - body.clientHeight) < 60;
+    body.textContent = (run.command_preview ? `$ ${run.command_preview}\n${"=".repeat(60)}\n` : "") + (run.full_log || run.output_tail || "(暂无输出)");
+    if (atBottom) body.scrollTop = body.scrollHeight;
+    if (run.status !== "running" && run.status !== "queued" && logPollTimer) {
+      clearInterval(logPollTimer);
+      logPollTimer = null;
+    }
+  } catch (e) {
+    console.error(e);
   }
 }
 
@@ -1326,11 +1402,14 @@ function copyLogModal() {
 
 /* Diff Modal */
 async function showDiff(wtName) {
-  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/worktrees/${encodeURIComponent(wtName)}/diff`);
-  const d = await r.json();
-  document.getElementById("diffModalTitle").textContent = `Git Diff — ${wtName} (${d.path || ""})`;
-  document.getElementById("diffModalBody").textContent = (d.status ? "=== STATUS ===\n" + d.status + "\n" : "") + (d.diff || d.error || "");
-  document.getElementById("diffModal").classList.add("open");
+  try {
+    const d = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/worktrees/${encodeURIComponent(wtName)}/diff`);
+    document.getElementById("diffModalTitle").textContent = `Git Diff — ${wtName} (${d.path || ""})`;
+    document.getElementById("diffModalBody").textContent = (d.status ? "=== STATUS ===\n" + d.status + "\n" : "") + (d.diff || d.error || "");
+    document.getElementById("diffModal").classList.add("open");
+  } catch (e) {
+    showToast("❌ 获取 Diff 失败: " + String(e));
+  }
 }
 function closeDiff() { document.getElementById("diffModal").classList.remove("open"); }
 

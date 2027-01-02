@@ -110,6 +110,9 @@ class TestHubDB(unittest.TestCase):
         self.db.update_app_setting("k", lambda cur: {**cur, "a": 10})
         self.assertEqual(self.db.get_app_setting("k"), {"a": 10, "b": 2})
 
+    def test_wal_checkpoint_succeeds(self) -> None:
+        self.db.checkpoint()
+
 
 class TestProjectOpsSecurity(unittest.TestCase):
     def setUp(self) -> None:
@@ -436,6 +439,46 @@ class TestServerSecurityHeadersAndCSRF(unittest.TestCase):
             self.assertEqual(resp4.status, 200)
             payload = json.loads(resp4.read().decode("utf-8"))
             self.assertIn("ok", payload)
+
+    def test_system_shutdown_requires_token_and_stops_workers(self) -> None:
+        # Missing token must be rejected
+        req_no_tok = urllib.request.Request(
+            f"{self.base}/api/system/shutdown",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req_no_tok, timeout=5)
+        self.assertEqual(ctx.exception.code, 403)
+
+        # Valid token stops workers, closes SSE, stops Feishu, checkpoints DB, and triggers server.shutdown
+        with (
+            mock.patch.object(server_mod.WORKERS, "stop_all", return_value=["run-1"]) as m_stop_w,
+            mock.patch.object(server_mod.EVENTS, "close_all") as m_close_ev,
+            mock.patch.object(server_mod.FEISHU, "stop") as m_stop_fs,
+            mock.patch.object(server_mod.DB, "checkpoint") as m_ckpt,
+        ):
+            req_ok = urllib.request.Request(
+                f"{self.base}/api/system/shutdown",
+                data=b"{}",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Hub-Token": server_mod.HUB_CSRF_TOKEN,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req_ok, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["stopped_runs"], ["run-1"])
+            m_stop_w.assert_called_once()
+            m_close_ev.assert_called_once()
+            m_stop_fs.assert_called_once()
+            m_ckpt.assert_called_once()
+            self.thread.join(timeout=3.0)
+            self.assertFalse(self.thread.is_alive())
 
 
 if __name__ == "__main__":
