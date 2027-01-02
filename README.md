@@ -19,12 +19,13 @@ flowchart LR
     AG <--> Mail
 ```
 
-### 核心设计原则（v3.2）
-1. **高效上下文与会话复用（v3.2 新增）**：
-   - **CLI 会话复用（Session Resume）**：按 `(project, thread, agent)` 持久化 `codex exec resume` / `agy --resume` / `codebuddy --resume --resume-create-missing` 会话 ID，返工与收口轮次发送增量 Delta Prompt，失效自动回退全新会话，顶栏支持一键开关与 `🧹 重置会话`；
-   - **首尾智能上下文窗口**：最新直接交接消息放宽至 3,000 字并采用「保留开头结论 + 保留末尾行动项/路径」智能压缩，不再误切关键交接清单；
-   - **并行扇出 + 自动汇聚屏障（Fan-out / Fan-in）**：同一波次并行派发多端任务时，自动等全部并发成员完工后再统一交接下游审查，避免过早触发返工；
-   - **跨 Worktree 只读挂载 + 流式步骤进度**：3-Worktree 模式下自动透传 `--add-dir` 消除跨目录读取摩擦，`agy` 接入 `--output-format stream-json` 实时展示执行步骤。
+### 核心设计原则（v3.4.1）
+1. **高效上下文与会话复用（v3.2–v3.4.1）**：
+   - **CLI 会话复用与自动轮换（Session Reuse & Auto-Rotation）**：按 `(project, thread, agent)` 持久化引擎隔离的会话 ID（`codex exec resume` / `agy --resume` / `codebuddy --resume --resume-create-missing`），返工轮次发送增量 Delta Prompt，失效自动冷启动回退，达到轮次/步数/Token 阈值自动轮换；
+   - **逻辑席位与 CLI 引擎热解耦 + 额度自动顶班（v3.3）**：三个协作席位可随时热切换底层引擎（`codebuddy` / `codex` / `agy`），配置备用引擎后遇限流/额度不足自动原地顶班；
+   - **飞书长连接手机双向遥控（v3.4，可选 `lark-oapi`）**：零公网 IP 实时推送中断/完成卡片，支持一次性 6 位验证码安全绑定（`/bind <验证码>`）及手机端 `1/2/3` 续跑、`/switch` 热切引擎、`/stop` 急停、`/status` 查状态与 `@wb/@cx/@ag/@all` 远程派发；
+   - **首尾智能上下文窗口 + 并行扇出/自动汇聚屏障（Fan-out / Fan-in）**：同一波次并行派发多端任务时等全部成员完工再统一交接下游，并保留波次内成员互交接意图；
+   - **跨 Worktree 只读挂载 + 流式步骤进度**：3-Worktree 模式下自动透传 `--add-dir`，`agy` 接入 `--output-format stream-json` 实时展示执行步骤与连续网络错误熔断。
 2. **引擎与角色彻底解耦（项目级角色模板 + 自定义 Prompt）**：
    - 平台层只保留极简的协作基础设施协议（防双写、`NEXT_HANDOFF:` 自动接力与防死循环护栏），**不再写死软件研发角色**；
    - 每个项目独立配置角色模板与各端系统提示词，内置 **4 套开箱即用场景**：
@@ -43,7 +44,7 @@ flowchart LR
 
 ## 前置依赖
 
-- **Git**（支持 `git worktree`）与 **Python 3.10+**（仅使用标准库，无需 `pip install`）
+- **Git**（支持 `git worktree`）与 **Python 3.10+**（核心完全基于标准库；如需启用飞书手机遥控，可选安装 `pip install lark-oapi`）
 - **[mcp_agent_mail_rust](https://github.com/Dicklesworthstone/mcp_agent_mail_rust)**（提供 `am` Streamable HTTP MCP 服务）
 - **[beads (`bd`)](https://github.com/gastownhall/beads)**（提供嵌入式 Dolt 任务依赖图）
 - 按需安装参与协作的智能体 CLI（均会自动探测本机可用模型与权限配置）：
@@ -77,9 +78,16 @@ flowchart LR
 
 ## 安全说明
 
-- 默认仅绑定 `127.0.0.1` 回环地址，不对外网暴露。
-- 本地文件预览接口严格校验解析路径位于当前项目的 3 个 Worktree 根目录内，禁止 `../` 目录穿越，并强制屏蔽 `.agent-mail.token`、`.env*`、`.git/`、`.beads-credential-key` 等敏感文件。
+- 默认仅绑定 `127.0.0.1` 回环地址，并强制校验 `Host`、`Origin`、`Content-Type: application/json` 与一次性随机 `X-Hub-Token`（防本地 CSRF 与 DNS Rebinding 攻击），同时输出 `X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 安全头。
+- 本地文件预览接口严格校验解析路径位于当前项目的 Worktree 根目录内，禁止 `../` 目录穿越与通配符扩展，并强制屏蔽 `.agent-mail.token`、`.env*`、`.git/`、`.beads-credential-key`、`*.db`、`*.pem`、`*.key`、`.npmrc`、`id_rsa` 等敏感文件。
+- 飞书手机遥控采用「单人管理员白名单 + 电脑端一次性 6 位安全绑定码（`/bind <验证码>`）」双重防护，避免同租户他人抢注。
 - 运行时数据库 `data/hub.db` 与 `data/.agent-mail.token` 均在 `.gitignore` 中忽略。
+
+## 运行测试
+
+```powershell
+python -m unittest discover -s tests -v
+```
 
 ---
 
@@ -87,18 +95,23 @@ flowchart LR
 
 ```text
 .
-├── server.py                  # HTTP REST API + SSE 实时事件推送服务端
-├── workers.py                 # 调度引擎：队列合并、延迟上下文绑定、双超时、自动接力与续跑建议
+├── server.py                  # HTTP REST API + CSRF/Host 安全护栏 + SSE 实时事件推送服务端
+├── workers.py                 # 调度引擎：队列合并、延迟上下文绑定、双超时、自动接力、引擎热切与续跑建议
+├── feishu_bot.py              # 飞书 WebSocket 长连接双向遥控与里程碑告警（可选 lark-oapi）
 ├── project_ops.py             # 多项目向导、Beads/Worktree 操作、动态模型探测、安全只读文件预览
-├── mail_client.py             # mcp_agent_mail Streamable HTTP 客户端与缓存层
-├── db.py                      # SQLite (WAL) 持久化层（项目、频道、运行日志、接力状态）
+├── mail_client.py             # mcp_agent_mail Streamable HTTP 客户端（按 Token 隔离会话 + 并发拉取）
+├── db.py                      # SQLite (WAL) 持久化层（带 Schema 版本迁移、原子接力计数与日志留存清理）
+├── tests/
+│   └── test_hub_core.py       # 零外部依赖核心单元测试与 HTTP 安全集成测试
 ├── static/
 │   ├── index.html             # 三栏式多项目交互界面
 │   ├── style.css              # 深色主题与 Markdown/表格/弹窗样式
-│   └── app.js                 # GFM 渲染器、文件预览器、SSE 客户端与交互逻辑
+│   └── app.js                 # GFM 渲染器、事件委托防 XSS、文件预览器、SSE 客户端与交互逻辑
 ├── scripts/
 │   ├── start-agent-mail.ps1   # Agent Mail 服务启动脚本（含首次自动生成 Token）
-│   └── start-hub-v3.ps1       # 一键启动脚本
+│   ├── start-hub-v3.ps1       # 一键启动脚本（支持后台守护与自动拉起浏览器）
+│   ├── start-hub.bat          # Windows 双击启动入口
+│   └── stop-hub.bat           # Windows 一键停止入口
 ├── LICENSE                    # MIT License
 └── README.md
 ```

@@ -12,11 +12,13 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 HUB_ROOT = Path(__file__).resolve().parent
 DATA_DIR = HUB_ROOT / "data"
 DB_PATH = DATA_DIR / "hub.db"
+SCHEMA_VERSION = 2
+MAX_RUNS_PER_PROJECT = 300
 
 ROLE_PRESETS: dict[str, dict[str, Any]] = {
     "software_dev": {
@@ -228,6 +230,9 @@ class HubDB:
                 CREATE INDEX IF NOT EXISTS idx_runs_proj_time
                     ON runs(project_id, started_at DESC);
 
+                CREATE INDEX IF NOT EXISTS idx_runs_proj_thread_time
+                    ON runs(project_id, thread_id, started_at DESC);
+
                 CREATE TABLE IF NOT EXISTS relay_state (
                     project_id TEXT NOT NULL,
                     thread_id TEXT NOT NULL,
@@ -257,6 +262,7 @@ class HubDB:
                 );
                 """
             )
+            self._migrate_schema_locked(cur)
             # Mark any leftover running/queued runs from a previous crash as interrupted
             cur.execute(
                 """
@@ -269,6 +275,18 @@ class HubDB:
                 (utc_now(),),
             )
             self._conn.commit()
+
+    def _migrate_schema_locked(self, cur: sqlite3.Cursor) -> None:
+        row = cur.execute("PRAGMA user_version;").fetchone()
+        ver = int(row[0]) if row else 0
+        if ver < 2:
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_runs_proj_thread_time
+                    ON runs(project_id, thread_id, started_at DESC);
+                """
+            )
+            cur.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     # ---------- Projects ----------
 
@@ -501,6 +519,50 @@ class HubDB:
             )
             self._conn.commit()
 
+    def try_increment_relay_hop(
+        self,
+        project_id: str,
+        thread_id: str,
+        max_hops: int,
+    ) -> tuple[bool, int]:
+        """Atomically check and increment relay hop counter to prevent concurrent guardrail bypass."""
+        cap = max(1, int(max_hops or 1))
+        now = utc_now()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT hop_count FROM relay_state WHERE project_id = ? AND thread_id = ?",
+                (project_id, thread_id),
+            ).fetchone()
+            used = int(row["hop_count"]) if row else 0
+            if used >= cap:
+                self._conn.execute(
+                    """
+                    INSERT INTO relay_state (project_id, thread_id, hop_count, last_pause_reason, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(project_id, thread_id) DO UPDATE SET
+                        hop_count = excluded.hop_count,
+                        last_pause_reason = excluded.last_pause_reason,
+                        updated_at = excluded.updated_at
+                    """,
+                    (project_id, thread_id, used, f"已达自动接力上限 ({used}/{cap})", now),
+                )
+                self._conn.commit()
+                return False, used
+            new_hop = used + 1
+            self._conn.execute(
+                """
+                INSERT INTO relay_state (project_id, thread_id, hop_count, last_pause_reason, updated_at)
+                VALUES (?, ?, ?, NULL, ?)
+                ON CONFLICT(project_id, thread_id) DO UPDATE SET
+                    hop_count = excluded.hop_count,
+                    last_pause_reason = NULL,
+                    updated_at = excluded.updated_at
+                """,
+                (project_id, thread_id, new_hop, now),
+            )
+            self._conn.commit()
+            return True, new_hop
+
     # ---------- Runs ----------
 
     def insert_run(self, run: dict[str, Any]) -> None:
@@ -532,6 +594,21 @@ class HubDB:
                     int(run.get("duration_sec", 0)),
                 ),
             )
+            # Prune old finished runs beyond retention cap to prevent unbounded DB bloat
+            self._conn.execute(
+                """
+                DELETE FROM runs
+                WHERE project_id = ?
+                  AND status NOT IN ('running', 'queued')
+                  AND run_id NOT IN (
+                      SELECT run_id FROM runs
+                      WHERE project_id = ?
+                      ORDER BY started_at DESC
+                      LIMIT ?
+                  )
+                """,
+                (run["project_id"], run["project_id"], MAX_RUNS_PER_PROJECT),
+            )
             self._conn.commit()
 
     def update_run(self, run_id: str, **fields: Any) -> None:
@@ -549,7 +626,7 @@ class HubDB:
             "duration_sec",
             "relay_hop",
         }
-        cols = [k for k in fields.keys() if k in allowed]
+        cols = [k for k in fields if k in allowed]
         if not cols:
             return
         set_clause = ", ".join(f"{c} = ?" for c in cols)
@@ -558,20 +635,39 @@ class HubDB:
             self._conn.execute(f"UPDATE runs SET {set_clause} WHERE run_id = ?", vals)
             self._conn.commit()
 
-    def list_recent_runs(self, project_id: str, limit: int = 30) -> list[dict[str, Any]]:
+    def list_recent_runs(
+        self,
+        project_id: str,
+        limit: int = 30,
+        thread_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT run_id, project_id, thread_id, agent, status, trigger_source,
-                       relay_hop, command_preview, prompt_summary, output_tail,
-                       error, started_at, finished_at, duration_sec
-                FROM runs
-                WHERE project_id = ?
-                ORDER BY started_at DESC
-                LIMIT ?
-                """,
-                (project_id, limit),
-            ).fetchall()
+            if thread_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT run_id, project_id, thread_id, agent, status, trigger_source,
+                           relay_hop, command_preview, prompt_summary, output_tail,
+                           error, started_at, finished_at, duration_sec
+                    FROM runs
+                    WHERE project_id = ? AND thread_id = ?
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                    """,
+                    (project_id, thread_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT run_id, project_id, thread_id, agent, status, trigger_source,
+                           relay_hop, command_preview, prompt_summary, output_tail,
+                           error, started_at, finished_at, duration_sec
+                    FROM runs
+                    WHERE project_id = ?
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                    """,
+                    (project_id, limit),
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def get_run_detail(self, run_id: str) -> dict[str, Any] | None:
@@ -612,7 +708,10 @@ class HubDB:
                 VALUES (?, ?, ?, ?, 1, ?, ?)
                 ON CONFLICT(project_id, thread_id, agent) DO UPDATE SET
                     session_id = excluded.session_id,
-                    turn_count = agent_sessions.turn_count + 1,
+                    turn_count = CASE
+                        WHEN agent_sessions.session_id = excluded.session_id THEN agent_sessions.turn_count + 1
+                        ELSE 1
+                    END,
                     last_msg_id = CASE WHEN excluded.last_msg_id > 0 THEN excluded.last_msg_id ELSE agent_sessions.last_msg_id END,
                     updated_at = excluded.updated_at
                 """,
@@ -675,3 +774,33 @@ class HubDB:
                 (key, json.dumps(value, ensure_ascii=False), utc_now()),
             )
             self._conn.commit()
+
+    def update_app_setting(
+        self,
+        key: str,
+        updater: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Atomically read-modify-write a dict setting inside the DB lock."""
+        with self._lock:
+            row = self._conn.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()
+            current: dict[str, Any] = {}
+            if row:
+                try:
+                    loaded = json.loads(row["value_json"])
+                    if isinstance(loaded, dict):
+                        current = loaded
+                except Exception:
+                    current = {}
+            updated = updater(dict(current))
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(updated, ensure_ascii=False), utc_now()),
+            )
+            self._conn.commit()
+            return updated

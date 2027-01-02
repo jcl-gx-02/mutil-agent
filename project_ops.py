@@ -34,8 +34,8 @@ ENGINE_META: dict[str, dict[str, str]] = {
 }
 
 _MODEL_CACHE_LOCK = threading.Lock()
-_AGY_MODELS_CACHE: list[dict[str, str]] | None = None
-_CB_MODELS_CACHE: list[dict[str, str]] | None = None
+_MODEL_CACHE_TTL_SEC = 300.0
+_MODEL_CACHES: dict[str, tuple[float, list[dict[str, str]]]] = {}
 
 _CACHE_LOCK = threading.Lock()
 _BEADS_CACHE: dict[str, tuple[float, list[dict[str, Any]], str | None]] = {}
@@ -94,33 +94,36 @@ def load_codex_models() -> list[dict[str, str]]:
 
 
 def load_antigravity_models() -> list[dict[str, str]]:
-    global _AGY_MODELS_CACHE
+    now = time.time()
     with _MODEL_CACHE_LOCK:
-        if _AGY_MODELS_CACHE is not None:
-            return list(_AGY_MODELS_CACHE)
+        cached = _MODEL_CACHES.get("agy")
+        if cached and (now - cached[0]) < _MODEL_CACHE_TTL_SEC:
+            return list(cached[1])
     items: list[dict[str, str]] = [{"id": "", "label": "默认模型 (Antigravity CLI Default)"}]
     agy_bin = resolve_executable("agy")
     if agy_bin:
         rc, out, _ = run_cmd_capture([agy_bin, "models"], Path.home(), timeout=15)
         if rc == 0 and out:
-            for line in out.splitlines():
-                line = line.strip()
+            for raw_line in out.splitlines():
+                line = raw_line.strip()
                 if not line or "\t" not in line:
                     continue
                 mid, label = line.split("\t", 1)
                 mid, label = mid.strip(), label.strip()
                 if mid and not mid.startswith("Fetching"):
                     items.append({"id": mid, "label": label or mid})
-    with _MODEL_CACHE_LOCK:
-        _AGY_MODELS_CACHE = items
+    if len(items) > 1:
+        with _MODEL_CACHE_LOCK:
+            _MODEL_CACHES["agy"] = (time.time(), items)
     return list(items)
 
 
 def load_codebuddy_models() -> list[dict[str, str]]:
-    global _CB_MODELS_CACHE
+    now = time.time()
     with _MODEL_CACHE_LOCK:
-        if _CB_MODELS_CACHE is not None:
-            return list(_CB_MODELS_CACHE)
+        cached = _MODEL_CACHES.get("codebuddy")
+        if cached and (now - cached[0]) < _MODEL_CACHE_TTL_SEC:
+            return list(cached[1])
 
     items: list[dict[str, str]] = [{"id": "", "label": "默认模型 (CodeBuddy Default)"}]
     seen: set[str] = {""}
@@ -129,7 +132,7 @@ def load_codebuddy_models() -> list[dict[str, str]]:
     cb_bin = resolve_executable("codebuddy")
     if cb_bin:
         cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cb_bin, "--help"] if cb_bin.lower().endswith(".ps1") else [cb_bin, "--help"]
-        rc, out, err = run_cmd_capture(cmd, Path.home(), timeout=15)
+        _, out, err = run_cmd_capture(cmd, Path.home(), timeout=15)
         help_txt = (out or "") + "\n" + (err or "")
         m = re.search(r"Currently supported:\s*\(([^)]+)\)", help_txt, flags=re.I | re.S)
         if m:
@@ -161,8 +164,9 @@ def load_codebuddy_models() -> list[dict[str, str]]:
         except Exception:
             pass
 
-    with _MODEL_CACHE_LOCK:
-        _CB_MODELS_CACHE = items
+    if len(items) > 1:
+        with _MODEL_CACHE_LOCK:
+            _MODEL_CACHES["codebuddy"] = (time.time(), items)
     return list(items)
 
 
@@ -182,6 +186,7 @@ def run_cmd_capture(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            check=False,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         return proc.returncode, proc.stdout, proc.stderr
@@ -340,7 +345,23 @@ def get_worktree_diff(project: dict[str, Any], wt_name: str) -> dict[str, Any]:
     }
 
 
-BLOCKED_FILENAMES = {".agent-mail.token", ".env", ".env.local", ".beads-credential-key"}
+BLOCKED_FILENAMES = {
+    ".agent-mail.token",
+    ".env",
+    ".env.local",
+    ".beads-credential-key",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "id_rsa",
+    "id_ed25519",
+    "credentials.json",
+    "secrets.json",
+    "hub.db",
+    "hub.db-wal",
+    "hub.db-shm",
+}
+BLOCKED_EXTS = {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".db", ".sqlite", ".sqlite3", ".kdbx"}
 BLOCKED_DIR_PARTS = {".git", "embeddeddolt", ".dolt", "__pycache__", "node_modules", ".venv"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
 MAX_TEXT_BYTES = 1024 * 1024  # 1 MB
@@ -355,13 +376,11 @@ def _is_safe_file(root: Path, target: Path) -> bool:
             return False
         if not r_target.is_file():
             return False
-        if r_target.name.lower() in BLOCKED_FILENAMES or r_target.name.lower().startswith(".env."):
+        lname = r_target.name.lower()
+        if lname in BLOCKED_FILENAMES or lname.startswith(".env.") or r_target.suffix.lower() in BLOCKED_EXTS:
             return False
         rel_parts = r_target.relative_to(r_root).parts
-        for part in rel_parts[:-1]:
-            if part.lower() in BLOCKED_DIR_PARTS:
-                return False
-        return True
+        return all(part.lower() not in BLOCKED_DIR_PARTS for part in rel_parts[:-1])
     except Exception:
         return False
 
@@ -379,11 +398,26 @@ def _detect_file_kind(path: Path) -> str:
     return "code"
 
 
+def _find_exact_filename(root: Path, base: Path, filename: str) -> Path | None:
+    """Walk base directory safely (pruning blocked dirs) to match exact filename without glob wildcards."""
+    target_lower = filename.lower() if os.name == "nt" else filename
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d.lower() not in BLOCKED_DIR_PARTS]
+        for fname in filenames:
+            cmp_name = fname.lower() if os.name == "nt" else fname
+            if cmp_name == target_lower:
+                cand = Path(dirpath) / fname
+                if _is_safe_file(root, cand):
+                    return cand
+    return None
+
+
 def read_project_file(project: dict[str, Any], raw_path: str, preferred_wt: str = "auto") -> dict[str, Any]:
     """Safely read a file from any of the project's 3 worktrees with auto-location."""
     cleaned = unquote((raw_path or "").strip()).strip("`'\"")
-    # Strip line anchors like #L10-L20 or :42
-    cleaned = cleaned.split("#")[0].strip()
+    # Strip line anchors like #L10-L20 or trailing :42 (preserving Windows drive letters)
+    cleaned = re.sub(r"#L\d+(?:-L\d+)?$", "", cleaned, flags=re.I).strip()
+    cleaned = re.sub(r":\d+(?:-\d+)?$", "", cleaned).strip()
     if not cleaned:
         return {"ok": False, "error": "文件路径为空"}
 
@@ -448,9 +482,9 @@ def read_project_file(project: dict[str, Any], raw_path: str, preferred_wt: str 
                         rel = direct.resolve().relative_to(root.resolve()).as_posix()
                         matches[wt_name] = (direct.resolve(), rel, direct.stat().st_mtime)
                         break
-                    # Shallow recursive search inside docs/reports/handoffs
+                    # Shallow recursive search inside docs/reports/handoffs (exact match, no glob wildcards)
                     if sd in ("reports", "docs", "handoffs"):
-                        found_rec = next((x for x in base.rglob(rel_norm) if _is_safe_file(root, x)), None)
+                        found_rec = _find_exact_filename(root, base, rel_norm)
                         if found_rec:
                             rel = found_rec.resolve().relative_to(root.resolve()).as_posix()
                             matches[wt_name] = (found_rec.resolve(), rel, found_rec.stat().st_mtime)
@@ -663,61 +697,71 @@ def bootstrap_new_project(
 
     wt_codex = parent / f"{clean_name}-codex"
     wt_agy = parent / f"{clean_name}-antigravity"
+    if wt_codex.exists() or wt_agy.exists():
+        shutil.rmtree(repo, ignore_errors=True)
+        raise ValueError(f"同级 Worktree 目录已存在: {wt_codex} 或 {wt_agy}，请清理或更换项目名")
 
-    # 1. git init
-    rc, out, err = run_cmd_capture(["git", "init", "-b", "main"], repo)
-    if rc != 0:
-        raise RuntimeError(f"git init 失败: {err or out}")
-    run_cmd_capture(["git", "config", "user.name", f"{clean_name}-owner"], repo)
-    run_cmd_capture(["git", "config", "user.email", f"owner@{clean_name}.local"], repo)
+    try:
+        # 1. git init
+        rc, out, err = run_cmd_capture(["git", "init", "-b", "main"], repo)
+        if rc != 0:
+            raise RuntimeError(f"git init 失败: {err or out}")
+        run_cmd_capture(["git", "config", "user.name", f"{clean_name}-owner"], repo)
+        run_cmd_capture(["git", "config", "user.email", f"owner@{clean_name}.local"], repo)
 
-    # 2. bd init (if bd installed) and prune unused tool boilerplate (.claude, .cursor, CLAUDE.md)
-    bd_exe = resolve_executable("bd")
-    if bd_exe:
-        run_cmd_capture([bd_exe, "init", "--non-interactive"], repo, timeout=30)
-        for unused_dir in (".claude", ".cursor"):
-            ud = repo / unused_dir
-            if ud.exists():
-                shutil.rmtree(ud, ignore_errors=True)
-        claude_md = repo / "CLAUDE.md"
-        if claude_md.exists():
-            claude_md.unlink()
+        # 2. bd init (if bd installed) and prune unused tool boilerplate (.claude, .cursor, CLAUDE.md)
+        bd_exe = resolve_executable("bd")
+        if bd_exe:
+            run_cmd_capture([bd_exe, "init", "--non-interactive"], repo, timeout=30)
+            for unused_dir in (".claude", ".cursor"):
+                ud = repo / unused_dir
+                if ud.exists():
+                    shutil.rmtree(ud, ignore_errors=True)
+            claude_md = repo / "CLAUDE.md"
+            if claude_md.exists():
+                claude_md.unlink()
 
-    # 3. .gitignore, .codex/config.toml, AGENTS.md
-    gi = repo / ".gitignore"
-    existing_gi = gi.read_text(encoding="utf-8") if gi.exists() else ""
-    extra_gi = "\n# Local secrets\n.agent-mail.token\n.env\n.env.local\n"
-    if ".agent-mail.token" not in existing_gi:
-        gi.write_text(existing_gi.rstrip() + "\n" + extra_gi, encoding="utf-8")
+        # 3. .gitignore, .codex/config.toml, AGENTS.md
+        gi = repo / ".gitignore"
+        existing_gi = gi.read_text(encoding="utf-8") if gi.exists() else ""
+        extra_gi = "\n# Local secrets\n.agent-mail.token\n.env\n.env.local\n"
+        if ".agent-mail.token" not in existing_gi:
+            gi.write_text(existing_gi.rstrip() + "\n" + extra_gi, encoding="utf-8")
 
-    codex_dir = repo / ".codex"
-    codex_dir.mkdir(exist_ok=True)
-    (codex_dir / "config.toml").write_text(
-        '[features]\nhooks = true\n\n[mcp_servers.mcp_agent_mail]\nurl = "http://127.0.0.1:8765/mcp/"\nbearer_token_env_var = "AGENT_MAIL_BEARER_TOKEN"\ntool_timeout_sec = 120\n',
-        encoding="utf-8",
-    )
+        codex_dir = repo / ".codex"
+        codex_dir.mkdir(exist_ok=True)
+        (codex_dir / "config.toml").write_text(
+            '[features]\nhooks = true\n\n[mcp_servers.mcp_agent_mail]\nurl = "http://127.0.0.1:8765/mcp/"\nbearer_token_env_var = "AGENT_MAIL_BEARER_TOKEN"\ntool_timeout_sec = 120\n',
+            encoding="utf-8",
+        )
 
-    agents_md = AGENTS_MD_TEMPLATE.format(
-        name=clean_name,
-        repo_path=str(repo),
-        wt_codex=str(wt_codex),
-        wt_agy=str(wt_agy),
-    )
-    (repo / "AGENTS.md").write_text(agents_md, encoding="utf-8")
+        agents_md = AGENTS_MD_TEMPLATE.format(
+            name=clean_name,
+            repo_path=str(repo),
+            wt_codex=str(wt_codex),
+            wt_agy=str(wt_agy),
+        )
+        (repo / "AGENTS.md").write_text(agents_md, encoding="utf-8")
 
-    # 4. Initial commit + worktrees
-    run_cmd_capture(["git", "add", "."], repo)
-    rc, out, err = run_cmd_capture(["git", "commit", "-m", f"chore: initialize {clean_name} 3-agent workspace"], repo)
-    if rc != 0:
-        raise RuntimeError(f"git commit 失败: {err or out}")
+        # 4. Initial commit + worktrees
+        run_cmd_capture(["git", "add", "."], repo)
+        rc, out, err = run_cmd_capture(["git", "commit", "-m", f"chore: initialize {clean_name} 3-agent workspace"], repo)
+        if rc != 0:
+            raise RuntimeError(f"git commit 失败: {err or out}")
 
-    rc, out, err = run_cmd_capture(["git", "worktree", "add", "-b", "agent/codex", str(wt_codex), "main"], repo)
-    if rc != 0:
-        raise RuntimeError(f"创建 codex worktree 失败: {err or out}")
+        rc, out, err = run_cmd_capture(["git", "worktree", "add", "-b", "agent/codex", str(wt_codex), "main"], repo)
+        if rc != 0:
+            raise RuntimeError(f"创建 codex worktree 失败: {err or out}")
 
-    rc, out, err = run_cmd_capture(["git", "worktree", "add", "-b", "agent/antigravity", str(wt_agy), "main"], repo)
-    if rc != 0:
-        raise RuntimeError(f"创建 antigravity worktree 失败: {err or out}")
+        rc, out, err = run_cmd_capture(["git", "worktree", "add", "-b", "agent/antigravity", str(wt_agy), "main"], repo)
+        if rc != 0:
+            raise RuntimeError(f"创建 antigravity worktree 失败: {err or out}")
+    except Exception:
+        # Roll back partial workspace creation so retries don't leave orphaned directories
+        for d_path in (wt_agy, wt_codex, repo):
+            if d_path.exists():
+                shutil.rmtree(d_path, ignore_errors=True)
+        raise
 
     # 5. Register in Agent Mail
     mail_info = None

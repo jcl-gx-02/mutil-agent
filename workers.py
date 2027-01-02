@@ -12,6 +12,7 @@ v3.2 Multi-Project Worker Scheduler:
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
 import re
@@ -55,7 +56,37 @@ SESSION_MAX_TURNS = 10
 SESSION_MAX_TOKENS = 250_000
 SESSION_MAX_STEPS = 80
 MAX_CONSECUTIVE_AGY_ERRORS = 5
+MAX_LIVE_LOG_CHARS = 256_000
+AGY_PROMPT_SPILL_THRESHOLD = 4000
 NETWORK_RESET_RE = re.compile(r"(?i)(wsasend|forcibly closed|connection reset|network issue|timed out|eof|broken pipe)")
+
+ALL_AGENT_IDS: tuple[str, ...] = ("workbuddy-pm", "codex-dev", "antigravity-arch")
+AGENT_MENTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("workbuddy-pm", re.compile(r"(?i)@(?:workbuddy-pm|workbuddy|wb)(?=$|[\s,，。.:：;；)\]）】!！?？])")),
+    ("codex-dev", re.compile(r"(?i)@(?:codex-dev|codex|cx)(?=$|[\s,，。.:：;；)\]）】!！?？])")),
+    ("antigravity-arch", re.compile(r"(?i)@(?:antigravity-arch|antigravity|agy|ag)(?=$|[\s,，。.:：;；)\]）】!！?？])")),
+)
+ALL_MENTION_RE = re.compile(r"(?i)@(?:all|全体)(?=$|[\s,，。.:：;；)\]）】!！?？])")
+
+
+def parse_agent_mentions(
+    text: str,
+    *,
+    exclude: str | None = None,
+    allow_all: bool = False,
+) -> list[str]:
+    """Unified word-boundary @mention parser shared by workers, server, and Feishu bridge."""
+    if not text:
+        return []
+    if allow_all and ALL_MENTION_RE.search(text):
+        return [a for a in ALL_AGENT_IDS if a != exclude]
+    found: list[str] = []
+    for agent_id, pat in AGENT_MENTION_PATTERNS:
+        if agent_id == exclude:
+            continue
+        if pat.search(text) and agent_id not in found:
+            found.append(agent_id)
+    return found
 
 
 def get_slot_engine_cfg(settings: dict[str, Any], agent_name: str) -> tuple[str, str, dict[str, Any]]:
@@ -152,6 +183,7 @@ def kill_process_tree(proc: subprocess.Popen[str]) -> None:
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 capture_output=True,
                 timeout=8,
+                check=False,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         except Exception:
@@ -162,41 +194,36 @@ def kill_process_tree(proc: subprocess.Popen[str]) -> None:
         pass
 
 
+NEEDS_HUMAN_RE = re.compile(r"(?i)(?:^|\s)\*{0,2}\[NEEDS-HUMAN\]\*{0,2}(?:\s|$|[:：])")
+NEEDS_HUMAN_LINE_RE = re.compile(r"(?i)^\s*(?:[-*]\s*)?\*{0,2}\[NEEDS-HUMAN\]\*{0,2}(?:\s*$|\s*[:：])")
+
+
 def parse_relay_targets(reply_text: str, sender_name: str) -> list[str]:
     """Extract next-hop agent targets strictly from explicit handoff markers.
-    Only halts on an explicit bracketed [NEEDS-HUMAN] signal (not prose mentioning `needs-human` rules).
+    Only halts on an explicit standalone [NEEDS-HUMAN] directive near the handoff conclusion
+    (avoiding false halts when prose summarizes a resolved historical [NEEDS-HUMAN] state).
     """
     if not reply_text:
         return []
-    if re.search(r"(?i)(?:^|\s)\*{0,2}\[NEEDS-HUMAN\]\*{0,2}(?:\s|$|[:：])", reply_text):
-        return []
-
-    def _extract_mentions(segment: str) -> list[str]:
-        found: list[str] = []
-        low = segment.lower()
-        for name, aliases in (
-            ("workbuddy-pm", ["@workbuddy-pm", "@workbuddy"]),
-            ("codex-dev", ["@codex-dev", "@codex"]),
-            ("antigravity-arch", ["@antigravity-arch", "@antigravity"]),
-        ):
-            if name == sender_name:
-                continue
-            if any(a in low for a in aliases) and name not in found:
-                found.append(name)
-        return found
 
     handoff_matches = re.findall(r"(?im)^\s*(?:[-*]\s*)?[`*]{0,2}NEXT_HANDOFF[`*]{0,2}\s*[:：]\s*(.+)$", reply_text)
     if handoff_matches:
         last_line = handoff_matches[-1].strip().strip("`*")
         if re.search(r"(?i)\bnone\b|\[needs-human\]|无|暂停|人工", last_line):
             return []
-        return _extract_mentions(last_line)
+        tail_lines = [ln.strip() for ln in reply_text.splitlines() if ln.strip()][-5:]
+        if any(NEEDS_HUMAN_LINE_RE.search(ln) for ln in tail_lines):
+            return []
+        return parse_agent_mentions(last_line, exclude=sender_name, allow_all=True)
+
+    if NEEDS_HUMAN_RE.search(reply_text):
+        return []
 
     for m in re.finditer(r"(?im)From\s*[-–—]?>\s*To\*{0,2}\s*[:：]\s*(.+)$", reply_text):
         line = m.group(1)
         rhs = line.split("->", 1)[1] if "->" in line else line
         rhs = re.split(r"[（(]\s*(?:抄送|cc)", rhs, flags=re.I)[0]
-        targets = _extract_mentions(rhs)
+        targets = parse_agent_mentions(rhs, exclude=sender_name, allow_all=False)
         if targets:
             return targets
 
@@ -240,6 +267,20 @@ class WorkerManager:
             except Exception:
                 pass
 
+    def _append_log_chunk_locked(self, job: dict[str, Any], chunk: str) -> None:
+        if not chunk:
+            return
+        chunks = job.get("log_chunks")
+        if not isinstance(chunks, deque):
+            chunks = deque(chunks or [])
+            job["log_chunks"] = chunks
+        chunks.append(chunk)
+        total = int(job.get("log_chars") or 0) + len(chunk)
+        while total > MAX_LIVE_LOG_CHARS and len(chunks) > 1:
+            dropped = chunks.popleft()
+            total -= len(dropped)
+        job["log_chars"] = total
+
     def get_active_runs(self, project_id: str) -> list[dict[str, Any]]:
         now = time.time()
         result: list[dict[str, Any]] = []
@@ -247,6 +288,8 @@ class WorkerManager:
             for job in self._live_by_id.values():
                 if job["project_id"] != project_id:
                     continue
+                wids = list(job.get("wave_ids") or [])
+                wall_start = job.get("wall_started_epoch", job["started_epoch"])
                 result.append(
                     {
                         "run_id": job["run_id"],
@@ -256,14 +299,15 @@ class WorkerManager:
                         "status": job["status"],
                         "trigger_source": job["trigger_source"],
                         "relay_hop": job["relay_hop"],
-                        "wave_id": job.get("wave_id"),
+                        "wave_id": wids[-1] if wids else None,
+                        "wave_ids": wids,
                         "resumed": bool(job.get("resumed", False)),
                         "command_preview": job["command_preview"],
                         "prompt_summary": job["prompt_summary"],
                         "output_tail": job["output_tail"],
                         "coalesced_count": job.get("coalesced_count", 1),
                         "started_at": job["started_at"],
-                        "elapsed_sec": int(now - job["started_epoch"]),
+                        "elapsed_sec": int(now - wall_start),
                         "idle_sec": int(now - job.get("last_activity_epoch", now)) if job["status"] == "running" else 0,
                         "idle_timeout_sec": job.get("idle_timeout_sec", 900),
                         "max_timeout_sec": job.get("max_timeout_sec", 3600),
@@ -273,22 +317,27 @@ class WorkerManager:
         return result
 
     def get_live_log(self, run_id: str) -> dict[str, Any] | None:
+        snapshot: dict[str, Any] | None = None
+        chunks_copy: list[str] = []
         with self._lock:
             job = self._live_by_id.get(run_id)
             if job:
-                return {
+                chunks_copy = list(job.get("log_chunks", ()))
+                snapshot = {
                     "run_id": run_id,
                     "project_id": job["project_id"],
                     "thread_id": job["thread_id"],
                     "agent": job["agent"],
                     "status": job["status"],
                     "command_preview": job["command_preview"],
-                    "full_log": "".join(job.get("log_chunks", [])),
                     "output_tail": job["output_tail"],
                     "error": job.get("error"),
                     "started_at": job["started_at"],
                     "finished_at": None,
                 }
+        if snapshot is not None:
+            snapshot["full_log"] = "".join(chunks_copy)
+            return snapshot
         return self.db.get_run_detail(run_id)
 
     def create_wave(self, project_id: str, thread_id: str, agents: list[str], relay_hop: int = 0) -> str | None:
@@ -371,7 +420,14 @@ class WorkerManager:
                     existing["coalesced_count"] = existing.get("coalesced_count", 1) + 1
                     existing["instruction"] = existing["instruction"] + "\n\n[合并追加指令]\n" + instruction
                     existing["prompt_summary"] = instruction[:120]
-                    existing["relay_hop"] = max(existing["relay_hop"], relay_hop)
+                    existing["recipients_in_thread"] = list(
+                        dict.fromkeys(existing.get("recipients_in_thread", []) + list(recipients_in_thread))
+                    )
+                    if trigger_source == "human":
+                        existing["trigger_source"] = "human"
+                        existing["relay_hop"] = 0
+                    else:
+                        existing["relay_hop"] = max(existing["relay_hop"], relay_hop)
                     if wave_id:
                         wids = existing.setdefault("wave_ids", [])
                         if wave_id not in wids:
@@ -398,11 +454,13 @@ class WorkerManager:
                 "command_preview": "",
                 "prompt_summary": instruction[:120],
                 "output_tail": "",
-                "log_chunks": [],
+                "log_chunks": deque(),
+                "log_chars": 0,
                 "coalesced_count": 1,
                 "error": None,
                 "started_at": now_iso,
                 "started_epoch": now_ep,
+                "wall_started_epoch": now_ep,
                 "last_activity_epoch": now_ep,
             }
             self.db.insert_run(job)
@@ -420,9 +478,11 @@ class WorkerManager:
         if not queue or slot_key in self._running:
             return
         job = queue.pop(0)
+        now_ep = time.time()
         job["status"] = "running"
-        job["started_epoch"] = time.time()
-        job["last_activity_epoch"] = job["started_epoch"]
+        job["started_epoch"] = now_ep
+        job["wall_started_epoch"] = now_ep
+        job["last_activity_epoch"] = now_ep
         self._running[slot_key] = job
         self.db.update_run(job["run_id"], status="running")
         t = threading.Thread(target=self._run_worker, args=(slot_key, job), daemon=True)
@@ -532,7 +592,7 @@ class WorkerManager:
                     self.db.update_run(rid, status="cancelled", error="已触发一键急停", finished_at=now, duration_sec=0)
                 self._queues[(pid, agent)] = []
 
-            for (pid, agent), rj in list(self._running.items()):
+            for (pid, _agent), rj in list(self._running.items()):
                 if pid != project_id:
                     continue
                 rid = rj["run_id"]
@@ -546,6 +606,32 @@ class WorkerManager:
         for p in to_kill:
             kill_process_tree(p)
         self._emit(project_id, "runs_updated", {"stopped_all": stopped_ids})
+        return stopped_ids
+
+    def stop_all(self) -> list[str]:
+        """Gracefully cancel all active/queued runs across all projects during server shutdown."""
+        to_kill: list[subprocess.Popen[str]] = []
+        stopped_ids: list[str] = []
+        now = utc_now()
+        with self._lock:
+            self._waves.clear()
+            for slot_key, q in list(self._queues.items()):
+                for qj in q:
+                    rid = qj["run_id"]
+                    stopped_ids.append(rid)
+                    self._live_by_id.pop(rid, None)
+                    self.db.update_run(rid, status="cancelled", error="服务关闭，任务已停止", finished_at=now, duration_sec=0)
+                self._queues[slot_key] = []
+            for rj in list(self._running.values()):
+                rid = rj["run_id"]
+                stopped_ids.append(rid)
+                rj["status"] = "cancelled"
+                rj["error"] = "服务关闭，任务已停止"
+                p = self._procs.get(rid)
+                if p:
+                    to_kill.append(p)
+        for p in to_kill:
+            kill_process_tree(p)
         return stopped_ids
 
     def _build_live_snapshot(self, project: dict[str, Any], agent_name: str) -> str:
@@ -664,107 +750,112 @@ class WorkerManager:
             f"=== 本次任务指令 ===\n{instruction}\n"
         )
 
-    def _build_cli_command(
+    def _build_codebuddy_cmd(
         self,
         project: dict[str, Any],
-        agent_name: str,
+        cfg: dict[str, Any],
+        cwd: Path,
+        sibling_dirs: list[Path],
+        prompt: str,
+        resume_sid: str | None,
+        model_id: str,
+        is_fallback_run: bool,
+        fallback_tag: str,
+    ) -> tuple[list[str], Path, str | None, str, str | None]:
+        cb_bin = resolve_executable("codebuddy")
+        if not cb_bin:
+            raise RuntimeError("未找到 codebuddy CLI")
+        cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cb_bin] if cb_bin.lower().endswith(".ps1") else [cb_bin]
+        perm = str(cfg.get("permission_mode") or ("bypassPermissions" if is_fallback_run else "acceptEdits"))
+        cmd += ["-p", "--output-format", "text", "--permission-mode", perm]
+        if perm == "bypassPermissions":
+            cmd += ["-y"]
+        if model_id:
+            cmd += ["--model", model_id]
+        if sibling_dirs:
+            cmd += ["--add-dir", *[str(p) for p in sibling_dirs]]
+        det_sid: str | None = None
+        if project["settings"].get("relay", {}).get("session_reuse", True) and not is_fallback_run:
+            det_sid = resume_sid or f"hub-{project['id'][-6:]}-{uuid.uuid4().hex[:8]}"
+            cmd += ["--resume", det_sid, "--resume-create-missing"]
+        preview = f"{fallback_tag}codebuddy -p {'[resume] ' if resume_sid else ''}--permission-mode {perm}" + (f" --model {model_id}" if model_id else "")
+        return cmd, cwd, prompt, preview, det_sid
+
+    def _build_codex_cmd(
+        self,
+        cfg: dict[str, Any],
+        cwd: Path,
+        sibling_dirs: list[Path],
         prompt: str,
         resume_sid: str | None,
         tmp_out: Path | None,
-        prompt_spill_file: Path | None = None,
-        engine_override: str | None = None,
-        use_default_model: bool = False,
+        model_id: str,
+        effort_val: str,
+        fallback_tag: str,
     ) -> tuple[list[str], Path, str | None, str, str | None]:
-        """Return (cmd, cwd, stdin_payload, preview, deterministic_session_id).
-        v3.3: Decouples logical agent seat (cwd/worktree/identity) from CLI engine (codebuddy/codex/agy).
-        """
-        settings = project["settings"]
-        repo = Path(project["repo_path"])
-        wt_cx = Path(project["worktree_codex"])
-        wt_ag = Path(project["worktree_antigravity"])
-        is_isolated_wt = (wt_cx.resolve() != repo.resolve()) or (wt_ag.resolve() != repo.resolve())
-
-        slot_key, configured_engine, cfg = get_slot_engine_cfg(settings, agent_name)
-        engine = engine_override if (engine_override in ENGINE_META) else configured_engine
-        is_fallback_run = bool(engine_override and engine_override != configured_engine)
-
-        # Logical seat determines working directory and sibling readable worktrees
-        cwd = repo if agent_name == "workbuddy-pm" else (wt_cx if agent_name == "codex-dev" else wt_ag)
-        sibling_dirs: list[Path] = []
-        if is_isolated_wt:
-            for cand in (repo, wt_cx, wt_ag):
-                if cand.exists() and cand.resolve() != cwd.resolve():
-                    sibling_dirs.append(cand)
-
-        model_id = "" if (use_default_model or is_fallback_run) else str(cfg.get("model") or "").strip()
-        effort_val = str(cfg.get("effort") or "high").strip()
-        fallback_tag = "[代班] " if is_fallback_run else ""
-
-        if engine == "codebuddy":
-            cb_bin = resolve_executable("codebuddy")
-            if not cb_bin:
-                raise RuntimeError("未找到 codebuddy CLI")
-            cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cb_bin] if cb_bin.lower().endswith(".ps1") else [cb_bin]
-            perm = str(cfg.get("permission_mode") or ("bypassPermissions" if is_fallback_run else "acceptEdits"))
-            cmd += ["-p", "--output-format", "text", "--permission-mode", perm]
-            if perm == "bypassPermissions":
-                cmd += ["-y"]
+        cx_bin = resolve_executable("codex")
+        if not cx_bin:
+            raise RuntimeError("未找到 codex CLI")
+        cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cx_bin] if cx_bin.lower().endswith(".ps1") else [cx_bin]
+        raw_sb = cfg.get("sandbox") if isinstance(cfg.get("sandbox"), str) else cfg.get("codex_sandbox")
+        sandbox = str(raw_sb or "workspace-write")
+        is_git_repo = (cwd / ".git").exists()
+        if resume_sid:
+            cmd += ["exec", "resume"]
+            if not is_git_repo:
+                cmd += ["--skip-git-repo-check"]
+            if tmp_out:
+                cmd += ["-o", str(tmp_out)]
             if model_id:
-                cmd += ["--model", model_id]
-            if sibling_dirs:
-                cmd += ["--add-dir", *[str(p) for p in sibling_dirs]]
-            det_sid: str | None = None
-            if settings.get("relay", {}).get("session_reuse", True) and not is_fallback_run:
-                det_sid = resume_sid or f"hub-{project['id'][-6:]}-{uuid.uuid4().hex[:8]}"
-                cmd += ["--resume", det_sid, "--resume-create-missing"]
-            preview = f"{fallback_tag}codebuddy -p {'[resume] ' if resume_sid else ''}--permission-mode {perm}" + (f" --model {model_id}" if model_id else "")
-            return cmd, cwd, prompt, preview, det_sid
-
-        if engine == "codex":
-            cx_bin = resolve_executable("codex")
-            if not cx_bin:
-                raise RuntimeError("未找到 codex CLI")
-            cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", cx_bin] if cx_bin.lower().endswith(".ps1") else [cx_bin]
-            raw_sb = cfg.get("sandbox") if isinstance(cfg.get("sandbox"), str) else cfg.get("codex_sandbox")
-            sandbox = str(raw_sb or "workspace-write")
-            is_git_repo = (cwd / ".git").exists()
-            if resume_sid:
-                cmd += ["exec", "resume"]
-                if not is_git_repo:
-                    cmd += ["--skip-git-repo-check"]
-                if tmp_out:
-                    cmd += ["-o", str(tmp_out)]
-                if model_id:
-                    cmd += ["-m", model_id]
-                if effort_val:
-                    cmd += ["--effort", effort_val]
-                if sandbox == "danger-full-access":
-                    cmd += ["--dangerously-bypass-approvals-and-sandbox"]
-                cmd += [resume_sid, "-"]
-                preview = f"{fallback_tag}codex exec resume {resume_sid[:8]}" + (f" -m {model_id}" if model_id else "")
-            else:
-                cmd += ["exec", "-C", str(cwd), "--color", "never"]
-                if not is_git_repo:
-                    cmd += ["--skip-git-repo-check"]
-                if tmp_out:
-                    cmd += ["-o", str(tmp_out)]
-                for sd in sibling_dirs:
-                    cmd += ["--add-dir", str(sd)]
-                if model_id:
-                    cmd += ["-m", model_id]
-                if effort_val:
-                    cmd += ["-c", f'model_reasoning_effort="{effort_val}"']
-                if cfg.get("approve_for_me", True) and sandbox == "workspace-write":
-                    cmd += ["--approve-for-me"]
-                    perm_desc = "--approve-for-me"
-                else:
-                    cmd += ["-s", sandbox]
-                    perm_desc = f"-s {sandbox}"
-                cmd += ["-"]
-                preview = f"{fallback_tag}codex exec {perm_desc}" + (f" -m {model_id}" if model_id else "") + f" effort={effort_val}"
+                cmd += ["-m", model_id]
+            if effort_val:
+                cmd += ["--effort", effort_val]
+            if sandbox == "danger-full-access":
+                cmd += ["--dangerously-bypass-approvals-and-sandbox"]
+            elif cfg.get("approve_for_me", True) and sandbox == "workspace-write":
+                cmd += ["--approvals-reviewer", "auto_review"]
+            cmd += [resume_sid, "-"]
+            preview = f"{fallback_tag}codex exec resume {resume_sid[:8]}" + (f" -m {model_id}" if model_id else "") + f" effort={effort_val}"
             return cmd, cwd, prompt, preview, None
 
-        # engine == "agy" (Antigravity CLI with stream-json live step visibility + conversation_id capture)
+        cmd += ["exec", "-C", str(cwd), "--color", "never"]
+        if not is_git_repo:
+            cmd += ["--skip-git-repo-check"]
+        if tmp_out:
+            cmd += ["-o", str(tmp_out)]
+        for sd in sibling_dirs:
+            cmd += ["--add-dir", str(sd)]
+        if model_id:
+            cmd += ["-m", model_id]
+        if effort_val:
+            cmd += ["--effort", effort_val]
+        if sandbox == "danger-full-access":
+            cmd += ["--dangerously-bypass-approvals-and-sandbox"]
+            perm_desc = "--dangerously-bypass-approvals-and-sandbox"
+        elif cfg.get("approve_for_me", True) and sandbox == "workspace-write":
+            cmd += ["--approve-for-me"]
+            perm_desc = "--approve-for-me"
+        else:
+            cmd += ["-s", sandbox]
+            perm_desc = f"-s {sandbox}"
+        cmd += ["-"]
+        preview = f"{fallback_tag}codex exec {perm_desc}" + (f" -m {model_id}" if model_id else "") + f" effort={effort_val}"
+        return cmd, cwd, prompt, preview, None
+
+    def _build_agy_cmd(
+        self,
+        slot_key: str,
+        cfg: dict[str, Any],
+        cwd: Path,
+        sibling_dirs: list[Path],
+        prompt: str,
+        resume_sid: str | None,
+        prompt_spill_file: Path | None,
+        model_id: str,
+        effort_val: str,
+        is_fallback_run: bool,
+        fallback_tag: str,
+    ) -> tuple[list[str], Path, str | None, str, str | None]:
         agy_bin = resolve_executable("agy")
         if not agy_bin:
             raise RuntimeError("未找到 agy CLI")
@@ -807,6 +898,47 @@ class WorkerManager:
         preview = f"{fallback_tag}agy {'[resume] ' if resume_sid else ''}{mode_desc}" + (f" --model {model_id}" if model_id else "")
         return cmd, cwd, None, preview, None
 
+    def _build_cli_command(
+        self,
+        project: dict[str, Any],
+        agent_name: str,
+        prompt: str,
+        resume_sid: str | None,
+        tmp_out: Path | None,
+        prompt_spill_file: Path | None = None,
+        engine_override: str | None = None,
+        use_default_model: bool = False,
+    ) -> tuple[list[str], Path, str | None, str, str | None]:
+        """Return (cmd, cwd, stdin_payload, preview, deterministic_session_id).
+        v3.3: Decouples logical agent seat (cwd/worktree/identity) from CLI engine (codebuddy/codex/agy).
+        """
+        settings = project["settings"]
+        repo = Path(project["repo_path"])
+        wt_cx = Path(project["worktree_codex"])
+        wt_ag = Path(project["worktree_antigravity"])
+        is_isolated_wt = (wt_cx.resolve() != repo.resolve()) or (wt_ag.resolve() != repo.resolve())
+
+        slot_key, configured_engine, cfg = get_slot_engine_cfg(settings, agent_name)
+        engine = engine_override if (engine_override in ENGINE_META) else configured_engine
+        is_fallback_run = bool(engine_override and engine_override != configured_engine)
+
+        cwd = repo if agent_name == "workbuddy-pm" else (wt_cx if agent_name == "codex-dev" else wt_ag)
+        sibling_dirs: list[Path] = []
+        if is_isolated_wt:
+            for cand in (repo, wt_cx, wt_ag):
+                if cand.exists() and cand.resolve() != cwd.resolve():
+                    sibling_dirs.append(cand)
+
+        model_id = "" if (use_default_model or is_fallback_run) else str(cfg.get("model") or "").strip()
+        effort_val = str(cfg.get("effort") or "high").strip()
+        fallback_tag = "[代班] " if is_fallback_run else ""
+
+        if engine == "codebuddy":
+            return self._build_codebuddy_cmd(project, cfg, cwd, sibling_dirs, prompt, resume_sid, model_id, is_fallback_run, fallback_tag)
+        if engine == "codex":
+            return self._build_codex_cmd(cfg, cwd, sibling_dirs, prompt, resume_sid, tmp_out, model_id, effort_val, fallback_tag)
+        return self._build_agy_cmd(slot_key, cfg, cwd, sibling_dirs, prompt, resume_sid, prompt_spill_file, model_id, effort_val, is_fallback_run, fallback_tag)
+
     def _execute_cli_once(
         self,
         project: dict[str, Any],
@@ -834,7 +966,7 @@ class WorkerManager:
                 fd, tmp_name = tempfile.mkstemp(prefix="codex-v33-", suffix=".txt")
                 os.close(fd)
                 tmp_out = Path(tmp_name)
-            elif active_engine == "agy" and len(prompt) > 18000:
+            elif active_engine == "agy" and len(prompt) > AGY_PROMPT_SPILL_THRESHOLD:
                 fd, tmp_p = tempfile.mkstemp(prefix="agy-prompt-", suffix=".txt")
                 os.close(fd)
                 tmp_prompt = Path(tmp_p)
@@ -871,107 +1003,130 @@ class WorkerManager:
             with self._lock:
                 self._procs[run_id] = proc
 
-            if stdin_payload is not None and proc.stdin is not None:
-                try:
-                    proc.stdin.write(stdin_payload)
-                    proc.stdin.close()
-                except Exception:
-                    pass
-
             captured_sid: list[str | None] = [det_sid]
             agy_final_response: list[str] = []
             agy_stream_deltas: list[str] = []
-            display_lines: list[str] = []
+            display_lines: deque[str] = deque(maxlen=200)
+            attempt_chunks: deque[str] = deque()
+            attempt_chars = [0]
             agy_metrics: dict[str, int] = {"total_tokens": 0, "max_step": 0, "consecutive_errors": 0}
             circuit_broken: list[str | None] = [None]
 
+            def _record_attempt_chunk(text_chunk: str) -> None:
+                if not text_chunk:
+                    return
+                attempt_chunks.append(text_chunk)
+                attempt_chars[0] += len(text_chunk)
+                while attempt_chars[0] > MAX_LIVE_LOG_CHARS and len(attempt_chunks) > 1:
+                    attempt_chars[0] -= len(attempt_chunks.popleft())
+
             def _reader() -> None:
-                assert proc is not None and proc.stdout is not None
-                for raw_line in proc.stdout:
-                    clean_ln = strip_ansi(raw_line).rstrip()
-                    if active_engine == "agy" and clean_ln.startswith("{"):
-                        try:
-                            ev = json.loads(clean_ln)
-                            etype = ev.get("event")
-                            refresh_activity = True
-                            if etype == "init":
-                                cid = ev.get("conversation_id")
-                                if cid:
-                                    captured_sid[0] = str(cid)
-                                mdl = (ev.get("init") or {}).get("model", "")
-                                human_ln = f"▶ [init] 会话 {str(cid or '')[:8]} · model={mdl}"
-                            elif etype == "step_update":
-                                su = ev.get("step_update") or {}
-                                if su.get("conversation_id"):
-                                    captured_sid[0] = str(su["conversation_id"])
-                                step_idx = su.get("step_index")
-                                if isinstance(step_idx, int) and step_idx > agy_metrics["max_step"]:
-                                    agy_metrics["max_step"] = step_idx
-                                stype = su.get("step_type", "step")
-                                sstate = su.get("state", "")
-                                delta = su.get("text_delta") or ""
-                                if delta:
-                                    agy_stream_deltas.append(delta)
-                                if stype == "error_message":
-                                    refresh_activity = False
-                                    agy_metrics["consecutive_errors"] += 1
-                                    if agy_metrics["consecutive_errors"] >= MAX_CONSECUTIVE_AGY_ERRORS:
-                                        circuit_broken[0] = (
-                                            f"连续出现 {agy_metrics['consecutive_errors']} 次网络/服务端错误"
-                                            "（疑似本地代理断连或会话过大），已自动提前熔断"
-                                        )
+                if proc is None or proc.stdout is None:
+                    return
+                try:
+                    for raw_line in proc.stdout:
+                        clean_ln = strip_ansi(raw_line).rstrip()
+                        if active_engine == "agy" and clean_ln.startswith("{"):
+                            try:
+                                ev = json.loads(clean_ln)
+                                etype = ev.get("event")
+                                refresh_activity = True
+                                if etype == "init":
+                                    cid = ev.get("conversation_id")
+                                    if cid:
+                                        captured_sid[0] = str(cid)
+                                    mdl = (ev.get("init") or {}).get("model", "")
+                                    human_ln = f"▶ [init] 会话 {str(cid or '')[:8]} · model={mdl}"
+                                elif etype == "step_update":
+                                    su = ev.get("step_update") or {}
+                                    if su.get("conversation_id"):
+                                        captured_sid[0] = str(su["conversation_id"])
+                                    step_idx = su.get("step_index")
+                                    if isinstance(step_idx, int) and step_idx > agy_metrics["max_step"]:
+                                        agy_metrics["max_step"] = step_idx
+                                    stype = su.get("step_type", "step")
+                                    sstate = su.get("state", "")
+                                    delta = su.get("text_delta") or ""
+                                    if delta:
+                                        agy_stream_deltas.append(delta)
+                                    if stype == "error_message":
+                                        refresh_activity = False
+                                        agy_metrics["consecutive_errors"] += 1
+                                        if agy_metrics["consecutive_errors"] >= MAX_CONSECUTIVE_AGY_ERRORS:
+                                            circuit_broken[0] = (
+                                                f"连续出现 {agy_metrics['consecutive_errors']} 次网络/服务端错误"
+                                                "（疑似本地代理断连或会话过大），已自动提前熔断"
+                                            )
+                                    else:
+                                        agy_metrics["consecutive_errors"] = 0
+                                    tool_name = su.get("tool_name") or (su.get("tool_call") or {}).get("name") or ""
+                                    human_ln = f"• [step {su.get('step_index', '?')}] {stype}{(':' + tool_name) if tool_name else ''} ({sstate})"
+                                    if delta.strip():
+                                        human_ln += f": {delta.strip()[:90]}"
+                                elif etype == "result":
+                                    res_obj = ev.get("result") or {}
+                                    if res_obj.get("conversation_id"):
+                                        captured_sid[0] = str(res_obj["conversation_id"])
+                                    if res_obj.get("response"):
+                                        agy_final_response.append(str(res_obj["response"]))
+                                    usage = res_obj.get("usage") or {}
+                                    tt = usage.get("total_tokens")
+                                    if isinstance(tt, int) and tt > agy_metrics["total_tokens"]:
+                                        agy_metrics["total_tokens"] = tt
+                                    human_ln = f"✓ [result] status={res_obj.get('status')} dur={res_obj.get('duration_seconds', 0):.1f}s tokens={usage.get('total_tokens', '?')}"
                                 else:
-                                    agy_metrics["consecutive_errors"] = 0
-                                tool_name = su.get("tool_name") or (su.get("tool_call") or {}).get("name") or ""
-                                human_ln = f"• [step {su.get('step_index', '?')}] {stype}{(':' + tool_name) if tool_name else ''} ({sstate})"
-                                if delta.strip():
-                                    human_ln += f": {delta.strip()[:90]}"
-                            elif etype == "result":
-                                res_obj = ev.get("result") or {}
-                                if res_obj.get("conversation_id"):
-                                    captured_sid[0] = str(res_obj["conversation_id"])
-                                if res_obj.get("response"):
-                                    agy_final_response.append(str(res_obj["response"]))
-                                usage = res_obj.get("usage") or {}
-                                tt = usage.get("total_tokens")
-                                if isinstance(tt, int) and tt > agy_metrics["total_tokens"]:
-                                    agy_metrics["total_tokens"] = tt
-                                human_ln = f"✓ [result] status={res_obj.get('status')} dur={res_obj.get('duration_seconds', 0):.1f}s tokens={usage.get('total_tokens', '?')}"
-                            else:
-                                human_ln = clean_ln[:180]
-                            with self._lock:
-                                job["log_chunks"].append(human_ln + "\n")
-                                if refresh_activity:
-                                    job["last_activity_epoch"] = time.time()
-                                display_lines.append(human_ln)
-                                job["output_tail"] = "\n".join(display_lines[-6:])[-500:]
-                            continue
-                        except Exception:
-                            pass
+                                    human_ln = clean_ln[:180]
+                                line_with_nl = human_ln + "\n"
+                                _record_attempt_chunk(line_with_nl)
+                                with self._lock:
+                                    self._append_log_chunk_locked(job, line_with_nl)
+                                    if refresh_activity:
+                                        job["last_activity_epoch"] = time.time()
+                                    display_lines.append(human_ln)
+                                    job["output_tail"] = "\n".join(list(display_lines)[-6:])[-500:]
+                                continue
+                            except Exception:
+                                pass
 
-                    # Normal text line (Codex / CodeBuddy / fallback stderr)
-                    if active_engine == "codex" and not captured_sid[0]:
-                        m = CODEX_SID_RE.match(clean_ln)
-                        if m:
-                            captured_sid[0] = m.group(1)
-                    with self._lock:
-                        job["log_chunks"].append(raw_line)
-                        if clean_ln:
-                            job["last_activity_epoch"] = time.time()
-                            display_lines.append(clean_ln)
-                            job["output_tail"] = "\n".join(display_lines[-6:])[-500:]
+                        # Normal text line (Codex / CodeBuddy / fallback stderr)
+                        if active_engine == "codex" and not captured_sid[0]:
+                            m = CODEX_SID_RE.match(clean_ln)
+                            if m:
+                                captured_sid[0] = m.group(1)
+                        _record_attempt_chunk(raw_line)
+                        with self._lock:
+                            self._append_log_chunk_locked(job, raw_line)
+                            if clean_ln:
+                                job["last_activity_epoch"] = time.time()
+                                display_lines.append(clean_ln)
+                                job["output_tail"] = "\n".join(list(display_lines)[-6:])[-500:]
+                except Exception:
+                    pass
 
+            # Start draining stdout BEFORE writing stdin to prevent pipe buffer deadlock on Windows
             reader_t = threading.Thread(target=_reader, daemon=True)
             reader_t.start()
 
+            if stdin_payload is not None and proc.stdin is not None:
+                def _feed_stdin() -> None:
+                    try:
+                        if proc is not None and proc.stdin is not None:
+                            proc.stdin.write(stdin_payload)
+                            proc.stdin.close()
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_feed_stdin, daemon=True).start()
+
             timeout_kind: str | None = None
+            wall_start = job.get("wall_started_epoch", job["started_epoch"])
             while proc.poll() is None:
                 now = time.time()
                 if circuit_broken[0]:
                     timeout_kind = circuit_broken[0]
                     kill_process_tree(proc)
                     break
-                if (now - job["started_epoch"]) > max_timeout_sec:
+                if (now - wall_start) > max_timeout_sec:
                     timeout_kind = f"总时长超过上限（>{max_timeout_sec // 60}分钟）"
                     kill_process_tree(proc)
                     break
@@ -982,7 +1137,10 @@ class WorkerManager:
                 time.sleep(0.3)
 
             reader_t.join(timeout=3)
-            full_log = strip_ansi("".join(job["log_chunks"]))
+            attempt_log = strip_ansi("".join(attempt_chunks))
+            with self._lock:
+                full_chunks_copy = list(job.get("log_chunks", ()))
+            full_log = strip_ansi("".join(full_chunks_copy))
             rc = proc.returncode
 
             final_reply = ""
@@ -992,7 +1150,7 @@ class WorkerManager:
             elif tmp_out and tmp_out.exists():
                 final_reply = strip_ansi(tmp_out.read_text(encoding="utf-8", errors="replace")).strip()
             if not final_reply:
-                final_reply = full_log.strip()
+                final_reply = attempt_log.strip()
                 used_raw_log_fallback = True
 
             return {
@@ -1003,6 +1161,7 @@ class WorkerManager:
                 "total_tokens": agy_metrics["total_tokens"],
                 "max_step": agy_metrics["max_step"],
                 "final_reply": final_reply,
+                "attempt_log": attempt_log,
                 "full_log": full_log,
                 "used_raw_log_fallback": used_raw_log_fallback,
                 "session_id": captured_sid[0],
@@ -1029,18 +1188,17 @@ class WorkerManager:
         if not relay_cfg.get("enabled", True) or not next_targets:
             return
         max_hops = max(1, int(relay_cfg.get("max_hops", 5) or 5))
-        used_hops = self.db.get_relay_hop(pid, thread_id)
-        if used_hops >= max_hops:
-            self.db.set_relay_hop(pid, thread_id, used_hops, pause_reason=f"已达自动接力上限 ({used_hops}/{max_hops})")
+        allowed, hop_val = self.db.try_increment_relay_hop(pid, thread_id, max_hops)
+        if not allowed:
             target_str = ", ".join(f"@{t}" for t in next_targets)
             if self.mail:
                 self.mail.send_message(
                     project_key=latest_proj["project_key"],
                     sender_name="project-owner",
                     recipients=["workbuddy-pm", "codex-dev", "antigravity-arch"],
-                    subject=f"[{thread_id}] [NEEDS-HUMAN] 自动接力已达上限 ({used_hops}/{max_hops})",
+                    subject=f"[{thread_id}] [NEEDS-HUMAN] 自动接力已达上限 ({hop_val}/{max_hops})",
                     body_md=(
-                        f"🛑 **自动接力护栏触发**：线程 `#{thread_id}` 已连续自动接力 **{used_hops}/{max_hops}** 轮。\n\n"
+                        f"🛑 **自动接力护栏触发**：线程 `#{thread_id}` 已连续自动接力 **{hop_val}/{max_hops}** 轮。\n\n"
                         f"{source_summary}建议继续交接给 {target_str}，已自动暂停等待人工确认。\n"
                         f"可点击对话框上方的 **「💡 续跑建议」** 一键填入下一棒指令继续推进。"
                     ),
@@ -1051,8 +1209,7 @@ class WorkerManager:
             self._emit(pid, "thread_interrupted", {"thread_id": thread_id, "reason": "自动接力达到上限"})
             return
 
-        new_hop = used_hops + 1
-        self.db.set_relay_hop(pid, thread_id, new_hop, pause_reason=None)
+        new_hop = hop_val
         handoff_prompt = (
             f"【自动接力 第 {new_hop}/{max_hops} 轮】{source_summary}已完成并交接给你。\n"
             f"请结合最新群聊记录推进分配给你的任务；完成后给出精炼结构化汇报，并在最后单独一行用 `NEXT_HANDOFF:` 标明下一位接力对象（或 `NONE`）。"
@@ -1135,7 +1292,8 @@ class WorkerManager:
                 was_cancelled = job["status"] == "cancelled"
             first_elapsed = time.time() - first_attempt_start
             low_reply = (exec_res["final_reply"] or "").lower()
-            quota_hit_initial = detect_quota_error((exec_res["final_reply"] or "")[-4000:] + "\n" + (exec_res["full_log"] or "")[-4000:])
+            attempt_tail = (exec_res.get("attempt_log") or exec_res["full_log"] or "")[-4000:]
+            quota_hit_initial = detect_quota_error((exec_res["final_reply"] or "")[-4000:] + "\n" + attempt_tail)
             if (
                 not was_cancelled
                 and not exec_res["timeout_kind"]
@@ -1153,10 +1311,8 @@ class WorkerManager:
             ):
                 self.db.clear_session(pid, thread_id, agent_name)
                 with self._lock:
-                    now_retry = time.time()
-                    job["started_epoch"] = now_retry
-                    job["last_activity_epoch"] = now_retry
-                    job["log_chunks"].append("\n[Hub v3.3] 检测到旧会话复用失败，已自动回退为全新会话冷启动重试...\n")
+                    job["last_activity_epoch"] = time.time()
+                    self._append_log_chunk_locked(job, "\n[Hub v3.4.1] 检测到旧会话复用失败，已自动回退为全新会话冷启动重试...\n")
                 fresh_prompt = self._build_prompt(project, agent_name, thread_id, job["instruction"], thread_msgs, resumed_session=None)
                 exec_res = self._execute_cli_once(
                     project, job, agent_name, fresh_prompt, None, idle_timeout_sec, max_timeout_sec, engine_override=active_engine
@@ -1165,7 +1321,8 @@ class WorkerManager:
             # 2) Automatic Quota / Rate-Limit Failover to Fallback Engine (if configured!)
             with self._lock:
                 was_cancelled = job["status"] == "cancelled"
-            quota_hit = detect_quota_error((exec_res["final_reply"] or "")[-4000:] + "\n" + (exec_res["full_log"] or "")[-4000:])
+            attempt_tail = (exec_res.get("attempt_log") or exec_res["full_log"] or "")[-4000:]
+            quota_hit = detect_quota_error((exec_res["final_reply"] or "")[-4000:] + "\n" + attempt_tail)
             if (
                 not was_cancelled
                 and not exec_res["timeout_kind"]
@@ -1175,12 +1332,12 @@ class WorkerManager:
                 and active_engine != fallback_engine
                 and resolve_executable(ENGINE_META[fallback_engine]["bin"])
             ):
+                failed_primary = active_engine
                 with self._lock:
-                    now_fb = time.time()
-                    job["started_epoch"] = now_fb
-                    job["last_activity_epoch"] = now_fb
-                    job["log_chunks"].append(
-                        f"\n[Hub v3.3] 主引擎 `{active_engine}` 触发额度/限流受限（{quota_hit}），自动切换至备用引擎 `{fallback_engine}` 原地顶班执行...\n"
+                    job["last_activity_epoch"] = time.time()
+                    self._append_log_chunk_locked(
+                        job,
+                        f"\n[Hub v3.4.1] 主引擎 `{failed_primary}` 触发额度/限流受限（{quota_hit}），自动切换至备用引擎 `{fallback_engine}` 原地顶班执行...\n",
                     )
                 fresh_prompt = self._build_prompt(project, agent_name, thread_id, job["instruction"], thread_msgs, resumed_session=None)
                 exec_res = self._execute_cli_once(
@@ -1195,14 +1352,20 @@ class WorkerManager:
                     use_default_model=True,
                 )
                 used_fallback_banner = (
-                    f"> 🔄 **已触发备用引擎自动顶班**：主引擎 `{active_engine}` 额度/限流受限（`{quota_hit[:160]}`），"
+                    f"> 🔄 **已触发备用引擎自动顶班**：主引擎 `{failed_primary}` 额度/限流受限（`{quota_hit[:160]}`），"
                     f"本轮已自动由 `{fallback_engine}` 原地接力完成。\n\n"
                 )
                 active_engine = fallback_engine
-                quota_hit = detect_quota_error((exec_res["final_reply"] or "")[-4000:] + "\n" + (exec_res["full_log"] or "")[-4000:]) if exec_res["rc"] != 0 else None
+                fb_attempt_tail = (exec_res.get("attempt_log") or "")[-4000:]
+                quota_hit = (
+                    detect_quota_error((exec_res["final_reply"] or "")[-4000:] + "\n" + fb_attempt_tail)
+                    if exec_res["rc"] != 0
+                    else None
+                )
 
             with self._lock:
                 was_cancelled = job["status"] == "cancelled"
+            total_dur_sec = int(time.time() - job.get("wall_started_epoch", job["started_epoch"]))
 
             if was_cancelled:
                 fail_reason = "被手动取消"
@@ -1213,12 +1376,11 @@ class WorkerManager:
                     full_log=exec_res["full_log"][-120000:],
                     error=job.get("error") or "已由用户手动取消",
                     finished_at=utc_now(),
-                    duration_sec=int(time.time() - job["started_epoch"]),
+                    duration_sec=total_dur_sec,
                 )
                 return
 
             if exec_res["timeout_kind"]:
-                # If a resumed session triggered circuit breaker or became oversized, auto-clear it for next retry
                 rotated_note = ""
                 if saved_session and (
                     exec_res.get("circuit_broken")
@@ -1240,30 +1402,34 @@ class WorkerManager:
                     full_log=exec_res["full_log"][-120000:],
                     error=err_msg,
                     finished_at=utc_now(),
-                    duration_sec=int(time.time() - job["started_epoch"]),
+                    duration_sec=total_dur_sec,
                 )
                 if self.mail:
-                    self.mail.send_message(
-                        project_key=project["project_key"],
-                        sender_name=agent_name,
-                        recipients=["project-owner"],
-                        subject=f"[{thread_id}] {AGENTS_META[agent_name]['label']} {'网络熔断' if exec_res.get('circuit_broken') else '执行超时'}",
-                        body_md=body_detail,
-                        thread_id=thread_id,
-                        importance="high",
-                        repo_path=project["repo_path"],
-                    )
+                    try:
+                        self.mail.send_message(
+                            project_key=project["project_key"],
+                            sender_name=agent_name,
+                            recipients=["project-owner"],
+                            subject=f"[{thread_id}] {AGENTS_META[agent_name]['label']} {'网络熔断' if exec_res.get('circuit_broken') else '执行超时'}",
+                            body_md=body_detail,
+                            thread_id=thread_id,
+                            importance="high",
+                            repo_path=project["repo_path"],
+                        )
+                    except Exception:
+                        pass
                 invalidate_project_caches(pid)
-                self._emit(pid, "thread_interrupted", {"thread_id": thread_id, "reason": err_msg})
+                self._emit(pid, "thread_interrupted", {"thread_id": thread_id, "agent": agent_name, "reason": err_msg})
                 return
 
             rc = exec_res["rc"]
             final_reply = exec_res["final_reply"]
+            attempt_log_src = exec_res.get("attempt_log") or exec_res["full_log"] or ""
             if rc != 0 and not final_reply:
                 raise RuntimeError(f"CLI ({active_engine}) 返回退出码 {rc}")
             if rc != 0:
                 concise_err_body = (
-                    extract_concise_failure_log(exec_res["full_log"], max_chars=6000)
+                    extract_concise_failure_log(attempt_log_src, max_chars=6000)
                     if (exec_res.get("used_raw_log_fallback") or len(final_reply) > 12000)
                     else final_reply
                 )
@@ -1290,7 +1456,7 @@ class WorkerManager:
 
             # Auto-clear oversized or network-broken resumed session on failure
             if rc != 0 and saved_session:
-                tail_err_txt = (exec_res["full_log"] or "")[-3000:]
+                tail_err_txt = attempt_log_src[-3000:]
                 if (
                     NETWORK_RESET_RE.search(tail_err_txt)
                     or int(exec_res.get("max_step") or 0) >= SESSION_MAX_STEPS
@@ -1316,20 +1482,7 @@ class WorkerManager:
                     scoped_sid = encode_scoped_session(active_engine, str(exec_res["session_id"]))
                     self.db.upsert_session(pid, thread_id, agent_name, scoped_sid, last_msg_id=max_seen_msg_id)
 
-            reply_to = list(dict.fromkeys(["project-owner"] + [r for r in job["recipients_in_thread"] if r != agent_name]))
-            if self.mail:
-                self.mail.send_message(
-                    project_key=project["project_key"],
-                    sender_name=agent_name,
-                    recipients=reply_to,
-                    subject=f"[{thread_id}] {AGENTS_META[agent_name]['label']} {'额度受限' if (rc != 0 and quota_hit) else '回复'}",
-                    body_md=final_reply,
-                    thread_id=thread_id,
-                    importance="high" if rc != 0 else "normal",
-                    repo_path=project["repo_path"],
-                )
-            invalidate_project_caches(pid)
-
+            # Persist run output BEFORE posting to Agent Mail so a transient mail outage never loses completed work
             db_err = None if rc == 0 else (f"额度/限流受限 ({active_engine}): {quota_hit[:140]}" if quota_hit else f"exit code {rc}")
             self.db.update_run(
                 run_id,
@@ -1339,70 +1492,38 @@ class WorkerManager:
                 final_reply=final_reply[:60000],
                 error=db_err,
                 finished_at=utc_now(),
-                duration_sec=int(time.time() - job["started_epoch"]),
+                duration_sec=total_dur_sec,
             )
+
+            reply_to = list(dict.fromkeys(["project-owner"] + [r for r in job["recipients_in_thread"] if r != agent_name]))
+            if self.mail:
+                try:
+                    self.mail.send_message(
+                        project_key=project["project_key"],
+                        sender_name=agent_name,
+                        recipients=reply_to,
+                        subject=f"[{thread_id}] {AGENTS_META[agent_name]['label']} {'额度受限' if (rc != 0 and quota_hit) else '回复'}",
+                        body_md=final_reply,
+                        thread_id=thread_id,
+                        importance="high" if rc != 0 else "normal",
+                        repo_path=project["repo_path"],
+                    )
+                except Exception as mail_err:
+                    warn_msg = f"CLI 已完成但写入 Agent Mail 失败: {mail_err}"
+                    self.db.update_run(run_id, error=db_err or warn_msg)
+                    self._emit(pid, "mail_sync_failed", {"thread_id": thread_id, "agent": agent_name, "error": str(mail_err)})
+            invalidate_project_caches(pid)
+
             self._emit(pid, "message_added", {"thread_id": thread_id, "from": agent_name})
             if rc != 0:
                 self._emit(pid, "thread_interrupted", {"thread_id": thread_id, "agent": agent_name, "reason": db_err or fail_reason})
 
-            # v3.2.1 Auto-Relay with multi-wave Fan-In Barrier support
+            # v3.4.1 Auto-Relay with multi-wave Fan-In Barrier support
             latest_proj = self.db.get_project(pid)
             if rc == 0 and latest_proj:
-                next_targets = parse_relay_targets(final_reply, agent_name)
-                released_batches: list[tuple[list[str], list[str]]] = []
-                had_waves = False
-                still_waiting_wave = False
-                with self._lock:
-                    bound_wids = list(job.get("wave_ids") or [])
-                    job["wave_ids"] = []
-                    for wid in bound_wids:
-                        w = self._waves.get(wid)
-                        if not w:
-                            continue
-                        had_waves = True
-                        w["pending_agents"].discard(agent_name)
-                        if agent_name not in w["completed_agents"]:
-                            w["completed_agents"].append(agent_name)
-                        for nt in next_targets:
-                            if nt not in w["pending_agents"] and nt not in w["deferred_handoffs"]:
-                                w["deferred_handoffs"].append(nt)
-                        if not w["pending_agents"]:
-                            if w["deferred_handoffs"] and not w.get("failed_agents"):
-                                released_batches.append((list(w["completed_agents"]), list(w["deferred_handoffs"])))
-                            elif w["deferred_handoffs"] and w.get("failed_agents"):
-                                w["abort_reason"] = "波次内其他成员失败或被取消"
-                                aborted_waves.append(w)
-                            self._waves.pop(wid, None)
-                        else:
-                            still_waiting_wave = True
-                            self._emit(pid, "wave_waiting", {"wave_id": wid, "waiting_for": list(w["pending_agents"])})
-
-                if released_batches:
-                    merged_peers: list[str] = []
-                    merged_targets: list[str] = []
-                    for peers, tgs in released_batches:
-                        for p_ag in peers:
-                            if p_ag not in merged_peers:
-                                merged_peers.append(p_ag)
-                        for t_ag in tgs:
-                            if t_ag not in merged_targets:
-                                merged_targets.append(t_ag)
-                    peers_str = "并行波次（" + "、".join(f"`{a}`" for a in merged_peers) + "）已全部"
-                    self._trigger_relay_targets(latest_proj, thread_id, peers_str, merged_targets)
-                elif not had_waves and next_targets:
-                    self._trigger_relay_targets(latest_proj, thread_id, f"上一环节由 `{agent_name}` ", next_targets)
-                elif not still_waiting_wave and not aborted_waves:
-                    # Natural pipeline completion / human checkpoint (NEXT_HANDOFF: NONE or no relay)
-                    self._notify(
-                        pid,
-                        "completed",
-                        thread_id,
-                        {
-                            "agent": agent_name,
-                            "summary": final_reply,
-                            "duration_sec": int(time.time() - job["started_epoch"]),
-                        },
-                    )
+                aborted_waves.extend(
+                    self._handle_wave_and_relay(latest_proj, job, agent_name, thread_id, final_reply, total_dur_sec)
+                )
 
         except Exception as e:
             err_str = str(e)
@@ -1448,6 +1569,82 @@ class WorkerManager:
                 self._notify_aborted_waves(aborted_waves)
             self._emit(pid, "runs_updated", {"finished": run_id})
 
+    def _handle_wave_and_relay(
+        self,
+        latest_proj: dict[str, Any],
+        job: dict[str, Any],
+        agent_name: str,
+        thread_id: str,
+        final_reply: str,
+        duration_sec: int,
+    ) -> list[dict[str, Any]]:
+        """Update Fan-In wave barriers and trigger downstream auto-relay or completion notifications."""
+        pid = latest_proj["id"]
+        next_targets = parse_relay_targets(final_reply, agent_name)
+        released_batches: list[tuple[list[str], list[str]]] = []
+        completed_wave_peers: list[str] = []
+        local_aborted: list[dict[str, Any]] = []
+        had_waves = False
+        still_waiting_wave = False
+
+        with self._lock:
+            bound_wids = list(job.get("wave_ids") or [])
+            job["wave_ids"] = []
+            for wid in bound_wids:
+                w = self._waves.get(wid)
+                if not w:
+                    continue
+                had_waves = True
+                w["pending_agents"].discard(agent_name)
+                if agent_name not in w["completed_agents"]:
+                    w["completed_agents"].append(agent_name)
+                # Preserve peer handoffs even if target is still running in this wave
+                for nt in next_targets:
+                    if nt != agent_name and nt not in w["deferred_handoffs"]:
+                        w["deferred_handoffs"].append(nt)
+                if not w["pending_agents"]:
+                    if w["deferred_handoffs"] and not w.get("failed_agents"):
+                        released_batches.append((list(w["completed_agents"]), list(w["deferred_handoffs"])))
+                    elif w["deferred_handoffs"] and w.get("failed_agents"):
+                        w["abort_reason"] = "波次内其他成员失败或被取消"
+                        local_aborted.append(w)
+                    else:
+                        for peer in w["completed_agents"]:
+                            if peer not in completed_wave_peers:
+                                completed_wave_peers.append(peer)
+                    self._waves.pop(wid, None)
+                else:
+                    still_waiting_wave = True
+                    self._emit(pid, "wave_waiting", {"wave_id": wid, "waiting_for": list(w["pending_agents"])})
+
+        if released_batches:
+            merged_peers: list[str] = []
+            merged_targets: list[str] = []
+            for peers, tgs in released_batches:
+                for p_ag in peers:
+                    if p_ag not in merged_peers:
+                        merged_peers.append(p_ag)
+                for t_ag in tgs:
+                    if t_ag not in merged_targets:
+                        merged_targets.append(t_ag)
+            peers_str = "并行波次（" + "、".join(f"`{a}`" for a in merged_peers) + "）已全部"
+            self._trigger_relay_targets(latest_proj, thread_id, peers_str, merged_targets)
+        elif not had_waves and next_targets:
+            self._trigger_relay_targets(latest_proj, thread_id, f"上一环节由 `{agent_name}` ", next_targets)
+        elif not still_waiting_wave and not local_aborted:
+            who = "、".join(completed_wave_peers) if len(completed_wave_peers) > 1 else agent_name
+            self._notify(
+                pid,
+                "completed",
+                thread_id,
+                {
+                    "agent": who,
+                    "summary": final_reply,
+                    "duration_sec": duration_sec,
+                },
+            )
+        return local_aborted
+
     # ---------- Smart Resume Suggester ----------
 
     def suggest_resume(
@@ -1471,7 +1668,7 @@ class WorkerManager:
         in_prog = [i for i in issues if i.get("status") == "in_progress"]
         needs_human = [i for i in issues if "needs-human" in (i.get("labels") or []) and i.get("status") != "closed"]
         worktrees = get_project_worktrees(project, max_age_sec=6.0)
-        recent_runs = [r for r in self.db.list_recent_runs(pid, limit=15) if r["thread_id"] == thread_id]
+        recent_runs = self.db.list_recent_runs(pid, limit=10, thread_id=thread_id)
         last_run = recent_runs[0] if recent_runs else None
 
         suggestions: list[dict[str, Any]] = []
@@ -1627,9 +1824,19 @@ class WorkerManager:
             "targets 只能从 workbuddy-pm, codex-dev, antigravity-arch 中选。\n\n"
             f"线程: {thread_id}\n未关闭任务:\n" + "\n".join(open_issues) + f"\n\n最近消息:\n{msgs_txt}\n\n上次执行尾日志:\n{tail}\n"
         )[:12000]
+        tmp_prompt: Path | None = None
         try:
+            cmd = [agy_bin, "--output-format", "text", "--mode", "plan"]
+            if len(prompt) > AGY_PROMPT_SPILL_THRESHOLD:
+                fd, tmp_p = tempfile.mkstemp(prefix="agy-suggest-", suffix=".txt")
+                os.close(fd)
+                tmp_prompt = Path(tmp_p)
+                tmp_prompt.write_text(prompt, encoding="utf-8")
+                cmd += ["--add-dir", str(tmp_prompt.parent.resolve()), f"--print=请完整读取 `{tmp_prompt}` 并严格按要求仅输出 JSON 对象。"]
+            else:
+                cmd += [f"--print={prompt}"]
             proc = subprocess.run(
-                [agy_bin, "--output-format", "text", "--mode", "plan", f"--print={prompt}"],
+                cmd,
                 cwd=project["repo_path"],
                 env=build_env(project["repo_path"]),
                 capture_output=True,
@@ -1637,6 +1844,7 @@ class WorkerManager:
                 encoding="utf-8",
                 errors="replace",
                 timeout=35,
+                check=False,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             raw = strip_ansi(proc.stdout or "").strip()
@@ -1649,7 +1857,7 @@ class WorkerManager:
                 for s in parsed["suggestions"][:2]:
                     if not isinstance(s, dict) or not s.get("prompt"):
                         continue
-                    tgs = [t for t in (s.get("targets") or []) if t in ("workbuddy-pm", "codex-dev", "antigravity-arch")]
+                    tgs = [t for t in (s.get("targets") or []) if t in ALL_AGENT_IDS]
                     valid.append({
                         "label": str(s.get("label") or "AI 续跑建议")[:32],
                         "targets": tgs or ["antigravity-arch"],
@@ -1659,4 +1867,10 @@ class WorkerManager:
                     return {"diagnosis": str(parsed.get("diagnosis") or ""), "suggestions": valid}
         except Exception:
             return None
+        finally:
+            if tmp_prompt and tmp_prompt.exists():
+                try:
+                    tmp_prompt.unlink()
+                except Exception:
+                    pass
         return None

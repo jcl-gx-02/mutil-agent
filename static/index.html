@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Agent Hub v3.4 — 多项目多智能体协作平台</title>
+  <meta name="hub-token" content="" />
+  <title>Agent Hub v3.4.1 — 多项目多智能体协作平台</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -13,7 +14,7 @@
     <div class="brand-group">
       <span class="brand-dot"></span>
       <span class="brand-title">Agent Hub</span>
-      <span class="badge">v3.4</span>
+      <span class="badge">v3.4.1</span>
       <select id="projectSelect" class="proj-select" title="切换项目"></select>
       <button class="small primary" onclick="openProjectModal()">+ 项目</button>
     </div>
@@ -471,8 +472,9 @@
         <input type="password" id="fsAppSecret" placeholder="输入 App Secret" style="background:#0b1222; border:1px solid var(--border); border-radius:7px; padding:5px 8px;" />
       </div>
       <div class="field">
-        <label>授权管理员 open_id（单人安全白名单，留空可在飞书给机器人发 /bind 自动绑定）</label>
-        <input type="text" id="fsOpenId" placeholder="留空后在飞书私聊机器人发送 /bind 自动填入" />
+        <label>授权管理员 open_id（单人安全白名单，留空可在飞书给机器人发 <code>/bind 验证码</code> 自动绑定）</label>
+        <input type="text" id="fsOpenId" placeholder="留空后在飞书私聊机器人发送 /bind <6位验证码> 自动填入" />
+        <div id="fsBindCodeBox" style="display:none; margin-top:4px; font-size:11.5px; color:#93c5fd; padding:5px 8px; border-radius:6px; background:rgba(59,130,246,.12); border:1px solid rgba(59,130,246,.35);"></div>
       </div>
 
       <div style="display:flex; gap:14px; flex-wrap:wrap;">

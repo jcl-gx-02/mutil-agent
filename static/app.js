@@ -1,4 +1,6 @@
-/* Agent Hub v3 Frontend Controller */
+/* Agent Hub v3.4.1 Frontend Controller */
+
+const HUB_TOKEN = ((document.querySelector('meta[name="hub-token"]') || {}).content || "").trim();
 
 let meta = null;
 let currentProjectId = null;
@@ -25,12 +27,33 @@ function showToast(msg) {
   setTimeout(() => el.classList.remove("show"), 2600);
 }
 
+async function apiPost(url, payload = null) {
+  const headers = { "X-Hub-Token": HUB_TOKEN };
+  const opts = { method: "POST", headers };
+  if (payload !== null) {
+    headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(payload);
+  }
+  const r = await fetch(url, opts);
+  let data = {};
+  try {
+    data = await r.json();
+  } catch {
+    data = { ok: false, error: `HTTP ${r.status}` };
+  }
+  if (!r.ok && !data.error) {
+    data.error = `请求失败 (HTTP ${r.status})`;
+  }
+  return data;
+}
+
 function escapeHtml(s) {
   return String(s || "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function formatTime(iso) {
@@ -48,10 +71,10 @@ function senderMeta(name) {
   const cxR = roles.codex && roles.codex.display_name ? ` · ${roles.codex.display_name}` : "";
   const agR = roles.antigravity && roles.antigravity.display_name ? ` · ${roles.antigravity.display_name}` : "";
   if (name === "project-owner") return { label: "你 (Owner)", cls: "ow", msgCls: "from-owner" };
-  if (name === "workbuddy-pm") return { label: `WorkBuddy${wbR}`, cls: "wb", msgCls: "from-workbuddy" };
-  if (name === "codex-dev") return { label: `Codex${cxR}`, cls: "cx", msgCls: "from-codex" };
-  if (name === "antigravity-arch") return { label: `Antigravity${agR}`, cls: "ag", msgCls: "from-antigravity" };
-  return { label: name || "unknown", cls: "", msgCls: "" };
+  if (name === "workbuddy-pm") return { label: escapeHtml(`WorkBuddy${wbR}`), cls: "wb", msgCls: "from-workbuddy" };
+  if (name === "codex-dev") return { label: escapeHtml(`Codex${cxR}`), cls: "cx", msgCls: "from-codex" };
+  if (name === "antigravity-arch") return { label: escapeHtml(`Antigravity${agR}`), cls: "ag", msgCls: "from-antigravity" };
+  return { label: escapeHtml(name || "unknown"), cls: "", msgCls: "" };
 }
 
 /* ---------- Full GFM Markdown Renderer (Tables, Lists, Headings, Code Copy) ---------- */
@@ -59,16 +82,15 @@ function senderMeta(name) {
 const FILE_EXT_RE = /^(?:(?:main|codex|antigravity):)?(?:[a-zA-Z]:[\\/])?[\w\u4e00-\u9fff\u3000-\u303f./\\-]+\.(?:md|markdown|csv|tsv|json|py|js|ts|tsx|jsx|toml|ya?ml|txt|log|sh|ps1|sql|html|css|png|jpe?g|webp|gif|svg)(?:#L\d+(?:-L\d+)?)?$/i;
 
 function formatInline(raw) {
-  // 1) Extract markdown links before escaping so file:/// and relative doc links open in preview modal
+  // 1) Extract markdown links before escaping; use data-* attributes + event delegation (prevents single-quote XSS)
   const placeholders = [];
   let work = String(raw || "");
   work = work.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
     const idx = placeholders.length;
     if (/^https?:\/\//i.test(href)) {
-      placeholders.push(`<a href="${escapeHtml(href)}" target="_blank" style="color:#93c5fd">${escapeHtml(label)}</a>`);
+      placeholders.push(`<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" style="color:#93c5fd">${escapeHtml(label)}</a>`);
     } else {
-      const encoded = encodeURIComponent(href);
-      placeholders.push(`<a href="#" class="file-chip" onclick="openFileModal(decodeURIComponent('${encoded}')); return false;">📄 ${escapeHtml(label)}</a>`);
+      placeholders.push(`<a href="#" class="file-chip" data-action="open-file" data-path="${escapeHtml(href)}">📄 ${escapeHtml(label)}</a>`);
     }
     return `@@INLINE_${idx}@@`;
   });
@@ -78,8 +100,7 @@ function formatInline(raw) {
     const idx = placeholders.length;
     const trimmed = codeTxt.trim();
     if (FILE_EXT_RE.test(trimmed)) {
-      const encoded = encodeURIComponent(trimmed);
-      placeholders.push(`<button type="button" class="file-chip" onclick="openFileModal(decodeURIComponent('${encoded}'))">📄 ${escapeHtml(trimmed)}</button>`);
+      placeholders.push(`<button type="button" class="file-chip" data-action="open-file" data-path="${escapeHtml(trimmed)}">📄 ${escapeHtml(trimmed)}</button>`);
     } else {
       placeholders.push(`<code>${escapeHtml(codeTxt)}</code>`);
     }
@@ -385,56 +406,64 @@ function onSlotEngineChange(prefix) {
 
 function applySettingsToUI(s) {
   if (!s) return;
+  const activeEl = document.activeElement;
+  const setValSafe = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && el !== activeEl) el.value = val;
+  };
+  const setChkSafe = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && el !== activeEl) el.checked = !!val;
+  };
   const wbEng = (s.workbuddy && s.workbuddy.engine) || "codebuddy";
   const cxEng = (s.codex && s.codex.engine) || "codex";
   const agEng = (s.antigravity && s.antigravity.engine) || "agy";
 
   if (s.workbuddy) {
-    document.getElementById("wbAuto").checked = !!s.workbuddy.auto_dispatch;
-    document.getElementById("wbEngine").value = wbEng;
-    document.getElementById("wbFallback").value = s.workbuddy.fallback_engine || "";
-    populateSlotModels("wb", wbEng, s.workbuddy.model);
-    document.getElementById("wbEffort").value = s.workbuddy.effort || "high";
-    document.getElementById("wbPerm").value = s.workbuddy.permission_mode || "acceptEdits";
-    document.getElementById("wbCodexSandbox").value = s.workbuddy.codex_sandbox || "workspace-write";
-    document.getElementById("wbAgyMode").value = s.workbuddy.agy_mode || "bypass";
+    setChkSafe("wbAuto", s.workbuddy.auto_dispatch);
+    setValSafe("wbEngine", wbEng);
+    setValSafe("wbFallback", s.workbuddy.fallback_engine || "");
+    if (document.getElementById("wbModel") !== activeEl) populateSlotModels("wb", wbEng, s.workbuddy.model);
+    setValSafe("wbEffort", s.workbuddy.effort || "high");
+    setValSafe("wbPerm", s.workbuddy.permission_mode || "acceptEdits");
+    setValSafe("wbCodexSandbox", s.workbuddy.codex_sandbox || "workspace-write");
+    setValSafe("wbAgyMode", s.workbuddy.agy_mode || "bypass");
     syncSlotEngineUI("wb", wbEng);
   }
   if (s.codex) {
-    document.getElementById("cxAuto").checked = !!s.codex.auto_dispatch;
-    document.getElementById("cxEngine").value = cxEng;
-    document.getElementById("cxFallback").value = s.codex.fallback_engine || "";
-    populateSlotModels("cx", cxEng, s.codex.model);
-    document.getElementById("cxEffort").value = s.codex.effort || "high";
-    document.getElementById("cxSandbox").value = s.codex.sandbox || "workspace-write";
-    document.getElementById("cxApprove").checked = !!s.codex.approve_for_me;
-    document.getElementById("cxPerm").value = s.codex.permission_mode || "acceptEdits";
-    document.getElementById("cxAgyMode").value = s.codex.agy_mode || "bypass";
+    setChkSafe("cxAuto", s.codex.auto_dispatch);
+    setValSafe("cxEngine", cxEng);
+    setValSafe("cxFallback", s.codex.fallback_engine || "");
+    if (document.getElementById("cxModel") !== activeEl) populateSlotModels("cx", cxEng, s.codex.model);
+    setValSafe("cxEffort", s.codex.effort || "high");
+    setValSafe("cxSandbox", s.codex.sandbox || "workspace-write");
+    setChkSafe("cxApprove", s.codex.approve_for_me);
+    setValSafe("cxPerm", s.codex.permission_mode || "acceptEdits");
+    setValSafe("cxAgyMode", s.codex.agy_mode || "bypass");
     syncSlotEngineUI("cx", cxEng);
   }
   if (s.antigravity) {
-    document.getElementById("agAuto").checked = !!s.antigravity.auto_dispatch;
-    document.getElementById("agEngine").value = agEng;
-    document.getElementById("agFallback").value = s.antigravity.fallback_engine || "";
-    populateSlotModels("ag", agEng, s.antigravity.model);
-    document.getElementById("agEffort").value = s.antigravity.effort || "high";
-    document.getElementById("agMode").value = s.antigravity.mode || "bypass";
-    document.getElementById("agSandbox").checked = !!s.antigravity.sandbox;
-    document.getElementById("agPerm").value = s.antigravity.permission_mode || "acceptEdits";
-    document.getElementById("agCodexSandbox").value = s.antigravity.codex_sandbox || "workspace-write";
+    setChkSafe("agAuto", s.antigravity.auto_dispatch);
+    setValSafe("agEngine", agEng);
+    setValSafe("agFallback", s.antigravity.fallback_engine || "");
+    if (document.getElementById("agModel") !== activeEl) populateSlotModels("ag", agEng, s.antigravity.model);
+    setValSafe("agEffort", s.antigravity.effort || "high");
+    setValSafe("agMode", s.antigravity.mode || "bypass");
+    setChkSafe("agSandbox", s.antigravity.sandbox);
+    setValSafe("agPerm", s.antigravity.permission_mode || "acceptEdits");
+    setValSafe("agCodexSandbox", s.antigravity.codex_sandbox || "workspace-write");
     syncSlotEngineUI("ag", agEng);
   }
   if (s.relay) {
-    document.getElementById("relayEnabled").checked = !!s.relay.enabled;
-    document.getElementById("relaySessionReuse").checked = s.relay.session_reuse !== false;
-    document.getElementById("relayFanIn").checked = s.relay.fan_in_barrier !== false;
-    document.getElementById("relayMaxHops").value = String(s.relay.max_hops || 5);
-    document.getElementById("relayIdleMin").value = String(s.relay.idle_timeout_min || 15);
-    document.getElementById("relayMaxMin").value = String(s.relay.max_timeout_min || 60);
+    setChkSafe("relayEnabled", s.relay.enabled);
+    setChkSafe("relaySessionReuse", s.relay.session_reuse !== false);
+    setChkSafe("relayFanIn", s.relay.fan_in_barrier !== false);
+    setValSafe("relayMaxHops", String(s.relay.max_hops || 5));
+    setValSafe("relayIdleMin", String(s.relay.idle_timeout_min || 15));
+    setValSafe("relayMaxMin", String(s.relay.max_timeout_min || 60));
   }
   if (s.roles) {
-    const activeEl = document.activeElement;
-    if (s.roles.preset && !dirtyRoleFields.size) document.getElementById("rolePresetSelect").value = s.roles.preset;
+    if (s.roles.preset && !dirtyRoleFields.size) setValSafe("rolePresetSelect", s.roles.preset);
     const setIfClean = (id, val) => {
       const el = document.getElementById(id);
       if (el && el !== activeEl && !dirtyRoleFields.has(id)) el.value = val || "";
@@ -512,21 +541,17 @@ function renderAll() {
   document.getElementById("groupCountBadge").textContent = String(groups.length);
   document.getElementById("taskCountBadge").textContent = String(tasks.length);
 
-  document.getElementById("groupChannelList").innerHTML = groups.map(c => {
-    const encTid = encodeURIComponent(c.thread_id);
-    return `
-    <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" onclick="selectThread(decodeURIComponent('${encTid}'))">
+  document.getElementById("groupChannelList").innerHTML = groups.map(c => `
+    <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" data-action="select-thread" data-thread="${escapeHtml(c.thread_id)}">
       <span class="channel-name"># ${escapeHtml(c.title || c.thread_id)}</span>
       <span class="badge">${c.count}</span>
     </div>
-  `;
-  }).join("");
+  `).join("");
 
   document.getElementById("taskThreadList").innerHTML = tasks.length ? tasks.map(c => {
     const dotCls = c.task_status === "closed" ? "dot-closed" : (c.task_status === "in_progress" ? "dot-prog" : "dot-open");
-    const encTid = encodeURIComponent(c.thread_id);
     return `
-      <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" onclick="selectThread(decodeURIComponent('${encTid}'))" title="${escapeHtml(c.title)}">
+      <div class="channel-item ${c.thread_id === currentThread ? "active" : ""}" data-action="select-thread" data-thread="${escapeHtml(c.thread_id)}" title="${escapeHtml(c.title)}">
         <span class="dot-sm ${dotCls}"></span>
         <span class="channel-name">${escapeHtml(c.thread_id)}</span>
         <span class="badge">${c.count}</span>
@@ -552,12 +577,12 @@ function renderAll() {
         </div>
         ${list.map(r => `
           <div class="queue-chip">
-            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer;" onclick="openLogModal('${escapeHtml(r.run_id)}')" title="点击查看实时日志">
+            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer;" data-action="open-log" data-run="${escapeHtml(r.run_id)}" title="点击查看实时日志">
               ${r.status === "running" ? "▶" : "⏳"} #${escapeHtml(r.thread_id)} ${r.coalesced_count > 1 ? `(合并×${r.coalesced_count})` : ""}
             </span>
             <span style="display:flex; gap:4px; flex-shrink:0;">
-              <button class="small" style="padding:1px 5px;" onclick="openLogModal('${escapeHtml(r.run_id)}')">日志</button>
-              <button class="danger small" style="padding:1px 5px;" onclick="cancelRun('${escapeHtml(r.run_id)}')">${r.status === "queued" ? "移出" : "停"}</button>
+              <button class="small" style="padding:1px 5px;" data-action="open-log" data-run="${escapeHtml(r.run_id)}">日志</button>
+              <button class="danger small" style="padding:1px 5px;" data-action="cancel-run" data-run="${escapeHtml(r.run_id)}">${r.status === "queued" ? "移出" : "停"}</button>
             </span>
           </div>
         `).join("")}
@@ -619,8 +644,8 @@ function renderAll() {
         <div class="active-item">
           <span>${r.status === "running" ? "▶" : "⏳"} <strong>${escapeHtml(r.agent)}</strong>${r.resumed ? ' <span class="badge" style="color:#a5b4fc; border-color:rgba(99,102,241,.5);">续聊</span>' : ""}（${r.status === "running" ? `运行 ${r.elapsed_sec}s · 静默 ${r.idle_sec}s` : "排队等待"}）<span class="mono">${escapeHtml(r.command_preview || "")}</span></span>
           <span style="display:flex; gap:5px;">
-            <button class="small" onclick="openLogModal('${escapeHtml(r.run_id)}')">📜 实时日志</button>
-            <button class="danger small" onclick="cancelRun('${escapeHtml(r.run_id)}')">${r.status === "queued" ? "移出队列" : "停止"}</button>
+            <button class="small" data-action="open-log" data-run="${escapeHtml(r.run_id)}">📜 实时日志</button>
+            <button class="danger small" data-action="cancel-run" data-run="${escapeHtml(r.run_id)}">${r.status === "queued" ? "移出队列" : "停止"}</button>
           </span>
         </div>
         ${r.output_tail ? `<div class="mono" style="background:#070b16; padding:5px 8px; border-radius:6px; white-space:pre-wrap; max-height:76px; overflow:hidden; font-size:11px;">${escapeHtml(r.output_tail)}</div>` : ""}
@@ -646,7 +671,7 @@ function renderAll() {
         : `<div style="color:#6ee7b7; font-size:11.5px; margin-top:5px;">工作区干净</div>`}
       <div style="margin-top:5px; font-size:11px; color:var(--muted);">${(w.recent_commits || []).map(c => escapeHtml(c)).join("<br/>")}</div>
       <div class="card-actions">
-        <button class="small" onclick="showDiff('${escapeHtml(w.name)}')">🔍 查看 Diff</button>
+        <button class="small" data-action="show-diff" data-wt="${escapeHtml(w.name)}">🔍 查看 Diff</button>
       </div>
     </div>
   `).join("");
@@ -664,7 +689,7 @@ function renderAll() {
         <div class="mono" style="margin-top:3px;">${formatTime(r.started_at)} · ${r.trigger_source === "relay" ? `自动接力 #${r.relay_hop}` : "人工触发"}</div>
         ${r.error ? `<div style="color:#fda4af; font-size:11.5px; margin-top:4px;">${escapeHtml(r.error)}</div>` : ""}
         <div class="card-actions">
-          <button class="small" onclick="openLogModal('${escapeHtml(r.run_id)}')">📜 查看完整日志</button>
+          <button class="small" data-action="open-log" data-run="${escapeHtml(r.run_id)}">📜 查看完整日志</button>
         </div>
       </div>
     `;
@@ -684,9 +709,6 @@ function renderBeads() {
     const cls = st === "closed" ? "tag-closed" : (st === "in_progress" ? "tag-prog" : "tag-open");
     const nh = (b.labels || []).includes("needs-human");
     const assignee = b.assignee || "antigravity-arch";
-    const encId = encodeURIComponent(b.id);
-    const encAssignee = encodeURIComponent(assignee);
-    const encTitle = encodeURIComponent(b.title || "");
     return `
       <div class="card">
         <div class="card-title">
@@ -696,9 +718,9 @@ function renderBeads() {
         <div class="mono" style="margin-top:3px;">${escapeHtml(b.id)} ${b.assignee ? "· 👤 " + escapeHtml(b.assignee) : ""}</div>
         ${nh ? `<div style="margin-top:4px;"><span class="tag tag-fail">⚠️ needs-human</span></div>` : ""}
         <div class="card-actions">
-          <button class="small" onclick="selectThread(decodeURIComponent('${encId}'))">💬 任务线程</button>
-          <button class="small" onclick="prefillTaskPrompt(decodeURIComponent('${encId}'),decodeURIComponent('${encAssignee}'),decodeURIComponent('${encTitle}'))">📝 填入指令</button>
-          ${st !== "closed" ? `<button class="small" onclick="beadAction(decodeURIComponent('${encId}'),'close')">✅ 关闭</button>` : ""}
+          <button class="small" data-action="select-thread" data-thread="${escapeHtml(b.id)}">💬 任务线程</button>
+          <button class="small" data-action="prefill-task" data-id="${escapeHtml(b.id)}" data-assignee="${escapeHtml(assignee)}" data-title="${escapeHtml(b.title || "")}">📝 填入指令</button>
+          ${st !== "closed" ? `<button class="small" data-action="bead-close" data-id="${escapeHtml(b.id)}">✅ 关闭</button>` : ""}
         </div>
       </div>
     `;
@@ -715,12 +737,10 @@ async function requestResumeSuggestion(useAi = false) {
   document.getElementById("aiRefineBtn").disabled = true;
 
   try {
-    const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/suggest-resume`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ thread_id: currentThread, use_ai: useAi }),
+    const d = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/suggest-resume`, {
+      thread_id: currentThread,
+      use_ai: useAi,
     });
-    const d = await r.json();
     if (!d.ok) {
       document.getElementById("resumeTitle").textContent = "💡 研判失败";
       document.getElementById("resumeDiag").textContent = d.error || "未知错误";
@@ -730,12 +750,15 @@ async function requestResumeSuggestion(useAi = false) {
     document.getElementById("resumeDiag").textContent = d.diagnosis || "";
     const pills = document.getElementById("resumePills");
     pills.innerHTML = (d.suggestions || []).map((s, idx) => `
-      <button class="resume-pill" onclick="applySuggestion(${idx})">
+      <button class="resume-pill" data-action="apply-suggestion" data-idx="${idx}">
         <strong>✨ ${escapeHtml(s.label)}</strong>
-        <span class="mono" style="margin-left:5px;">→ ${(s.targets || []).join(", ")}</span>
+        <span class="mono" style="margin-left:5px;">→ ${escapeHtml((s.targets || []).join(", "))}</span>
       </button>
     `).join("");
     window._lastSuggestions = d.suggestions || [];
+  } catch (e) {
+    document.getElementById("resumeTitle").textContent = "💡 研判异常";
+    document.getElementById("resumeDiag").textContent = String(e);
   } finally {
     document.getElementById("aiRefineBtn").disabled = false;
   }
@@ -794,17 +817,12 @@ async function sendChat() {
   const btn = document.getElementById("sendBtn");
   btn.disabled = true;
   try {
-    const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/chat/send`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text,
-        thread_id: currentThread,
-        targets,
-        importance: document.getElementById("msgImportance").value,
-      }),
+    const d = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/chat/send`, {
+      text,
+      thread_id: currentThread,
+      targets,
+      importance: document.getElementById("msgImportance").value,
     });
-    const d = await r.json();
     if (!d.ok) {
       showToast("❌ " + (d.error || "发送失败"));
     } else {
@@ -815,6 +833,8 @@ async function sendChat() {
       lastMsgSignature = "";
       await refreshState(true);
     }
+  } catch (e) {
+    showToast("❌ 发送异常: " + String(e));
   } finally {
     btn.disabled = false;
   }
@@ -881,18 +901,17 @@ async function saveProjectConfig() {
       },
     },
   };
-  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/config`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    dirtyRoleFields.clear();
-    const extra = d.sessions_cleared ? `（已自动刷新 ${d.sessions_cleared} 个旧会话）` : "";
-    showToast(`✅ 项目配置已持久化保存${extra}`);
-  } else {
-    showToast("❌ 保存失败");
+  try {
+    const d = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/config`, payload);
+    if (d.ok) {
+      dirtyRoleFields.clear();
+      const extra = d.sessions_cleared ? `（已自动刷新 ${d.sessions_cleared} 个旧会话）` : "";
+      showToast(`✅ 项目配置已持久化保存${extra}`);
+    } else {
+      showToast("❌ " + (d.error || "保存失败"));
+    }
+  } catch (e) {
+    showToast("❌ 保存异常: " + String(e));
   }
 }
 
@@ -916,39 +935,51 @@ async function createChannelPrompt() {
   const name = prompt("输入新群聊频道名（如 feature-auth 或 sprint-2）：");
   if (!name || !name.trim()) return;
   const tid = name.trim().replace(/\s+/g, "-");
-  await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/channels`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ thread_id: tid, title: name.trim(), kind: "group" }),
-  });
-  selectThread(tid);
+  try {
+    const d = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/channels`, {
+      thread_id: tid,
+      title: name.trim(),
+      kind: "group",
+    });
+    if (!d.ok) { showToast("❌ " + (d.error || "创建频道失败")); return; }
+    selectThread(tid);
+  } catch (e) {
+    showToast("❌ 创建频道异常: " + String(e));
+  }
 }
 
 async function resetThreadSessions() {
   if (!currentProjectId) return;
-  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/sessions/reset`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ thread_id: currentThread }),
-  });
-  const d = await r.json();
-  showToast(d.ok ? `🧹 已重置 #${currentThread} 的 ${d.cleared} 个智能体会话` : "❌ 重置失败");
-  refreshState(false);
+  try {
+    const d = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/sessions/reset`, {
+      thread_id: currentThread,
+    });
+    showToast(d.ok ? `🧹 已重置 #${currentThread} 的 ${d.cleared} 个智能体会话` : "❌ " + (d.error || "重置失败"));
+    refreshState(false);
+  } catch (e) {
+    showToast("❌ 重置异常: " + String(e));
+  }
 }
 
 async function cancelRun(runId) {
-  const r = await fetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
-  const d = await r.json();
-  showToast(d.ok ? (d.was_queued ? "🗑️ 已移出排队队列" : "⏹️ 已强制终止进程树") : "❌ " + (d.error || ""));
-  refreshState(false);
+  try {
+    const d = await apiPost(`/api/runs/${encodeURIComponent(runId)}/cancel`);
+    showToast(d.ok ? (d.was_queued ? "🗑️ 已移出排队队列" : "⏹️ 已强制终止进程树") : "❌ " + (d.error || ""));
+    refreshState(false);
+  } catch (e) {
+    showToast("❌ 取消异常: " + String(e));
+  }
 }
 
 async function stopAllProjectWorkers() {
   if (!currentProjectId || !confirm("确定关闭当前项目自动接力并停止全部运行与排队任务？")) return;
-  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/stop-all`, { method: "POST" });
-  const d = await r.json();
-  showToast(d.ok ? `⏹️ 已急停 ${d.killed.length} 个任务` : "❌ 急停失败");
-  refreshState(true);
+  try {
+    const d = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/stop-all`);
+    showToast(d.ok ? `⏹️ 已急停 ${d.killed.length} 个任务` : "❌ " + (d.error || "急停失败"));
+    refreshState(true);
+  } catch (e) {
+    showToast("❌ 急停异常: " + String(e));
+  }
 }
 
 function toggleNewBeadForm() {
@@ -967,32 +998,34 @@ async function createBead() {
   const description = document.getElementById("bdDesc").value.trim();
   const assignee = document.getElementById("bdAssignee").value;
   if (!title) { showToast("请输入任务标题"); return; }
-  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/beads/create`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title, description, assignee }),
-  });
-  const d = await r.json();
-  if (d.ok) {
-    document.getElementById("bdTitle").value = "";
-    document.getElementById("bdDesc").value = "";
-    document.getElementById("newBeadCard").style.display = "none";
-    showToast("✅ 任务已创建");
-    refreshState(true);
-  } else {
-    showToast("❌ " + (d.error || ""));
+  try {
+    const d = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/beads/create`, {
+      title,
+      description,
+      assignee,
+    });
+    if (d.ok) {
+      document.getElementById("bdTitle").value = "";
+      document.getElementById("bdDesc").value = "";
+      document.getElementById("newBeadCard").style.display = "none";
+      showToast("✅ 任务已创建");
+      refreshState(true);
+    } else {
+      showToast("❌ " + (d.error || ""));
+    }
+  } catch (e) {
+    showToast("❌ 创建异常: " + String(e));
   }
 }
 
 async function beadAction(id, action) {
-  const r = await fetch(`/api/projects/${encodeURIComponent(currentProjectId)}/beads/action`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id, action }),
-  });
-  const d = await r.json();
-  showToast(d.ok ? `✅ ${id}: ${action}` : "❌ " + (d.error || ""));
-  refreshState(true);
+  try {
+    const d = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/beads/action`, { id, action });
+    showToast(d.ok ? `✅ ${id}: ${action}` : "❌ " + (d.error || ""));
+    refreshState(true);
+  } catch (e) {
+    showToast("❌ 操作异常: " + String(e));
+  }
 }
 
 function prefillTaskPrompt(taskId, assignee, title) {
@@ -1043,9 +1076,8 @@ function renderDocsList() {
   }
   el.innerHTML = list.map(f => {
     const kb = f.size >= 1024 ? (f.size / 1024).toFixed(1) + " KB" : f.size + " B";
-    const enc = encodeURIComponent(f.rel_path);
     return `
-      <div class="card" style="cursor:pointer;" onclick="openFileModal(decodeURIComponent('${enc}'), '${escapeHtml(f.worktree)}')">
+      <div class="card" style="cursor:pointer;" data-action="open-file" data-path="${escapeHtml(f.rel_path)}" data-wt="${escapeHtml(f.worktree)}">
         <div class="card-title">
           <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">📄 ${escapeHtml(f.name)}</span>
           <span class="badge">${escapeHtml(f.worktree)}</span>
@@ -1111,9 +1143,8 @@ function renderFileModal() {
   document.getElementById("fileModalMeta").textContent = `${d.abs_path}  ·  ${kb}${d.truncated ? "（文件超过 1 MB，已截断预览）" : ""}`;
 
   const wts = d.available_worktrees || [d.worktree];
-  const enc = encodeURIComponent(d.rel_path);
   document.getElementById("fileModalWts").innerHTML = wts.map(w => `
-    <button class="wt-pill ${w === d.worktree ? "active" : ""}" onclick="openFileModal(decodeURIComponent('${enc}'), '${escapeHtml(w)}')">${escapeHtml(w)}</button>
+    <button class="wt-pill ${w === d.worktree ? "active" : ""}" data-action="open-file" data-path="${escapeHtml(d.rel_path)}" data-wt="${escapeHtml(w)}">${escapeHtml(w)}</button>
   `).join("");
 
   const toggleBtn = document.getElementById("fileViewToggleBtn");
@@ -1126,7 +1157,8 @@ function renderFileModal() {
 
   const body = document.getElementById("fileModalBody");
   if (d.kind === "image") {
-    body.innerHTML = `<img src="${d.data_uri}" alt="${escapeHtml(d.rel_path)}" />`;
+    const safeUri = typeof d.data_uri === "string" && d.data_uri.startsWith("data:image/") ? d.data_uri : "";
+    body.innerHTML = safeUri ? `<img src="${escapeHtml(safeUri)}" alt="${escapeHtml(d.rel_path)}" />` : `<div style="color:#fda4af;">非法图片数据</div>`;
     return;
   }
   if (fileShowRaw || d.kind === "code") {
@@ -1195,16 +1227,15 @@ async function submitImportProject() {
   const preset = document.getElementById("impPreset").value || "software_dev";
   const ensure_mail = document.getElementById("impEnsureMail").checked;
   if (!repo_path) { showToast("请填写本地项目路径"); return; }
-  const r = await fetch("/api/projects/import", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ repo_path, name, preset, ensure_mail }),
-  });
-  const d = await r.json();
-  if (!d.ok) { showToast("❌ " + (d.error || "")); return; }
-  closeProjectModal();
-  showToast(`✅ 已导入项目 ${d.project.name}`);
-  await loadMeta(d.project.id);
+  try {
+    const d = await apiPost("/api/projects/import", { repo_path, name, preset, ensure_mail });
+    if (!d.ok) { showToast("❌ " + (d.error || "")); return; }
+    closeProjectModal();
+    showToast(`✅ 已导入项目 ${d.project.name}`);
+    await loadMeta(d.project.id);
+  } catch (e) {
+    showToast("❌ 导入异常: " + String(e));
+  }
 }
 
 async function submitCreateProject() {
@@ -1217,16 +1248,13 @@ async function submitCreateProject() {
   btn.disabled = true;
   btn.textContent = "创建中...";
   try {
-    const r = await fetch("/api/projects/create", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, parent_dir, preset, lightweight }),
-    });
-    const d = await r.json();
+    const d = await apiPost("/api/projects/create", { name, parent_dir, preset, lightweight });
     if (!d.ok) { showToast("❌ " + (d.error || "")); return; }
     closeProjectModal();
     showToast(`🎉 已新建项目 ${d.project.name}`);
     await loadMeta(d.project.id);
+  } catch (e) {
+    showToast("❌ 创建异常: " + String(e));
   } finally {
     btn.disabled = false;
     btn.textContent = "一键创建并切换";
@@ -1324,6 +1352,16 @@ async function refreshFeishuStatus(fillInputs = false) {
       errBox.style.display = "none";
     }
 
+    const bindBox = document.getElementById("fsBindCodeBox");
+    if (bindBox) {
+      if (!fs.allowed_open_id && fs.bind_code) {
+        bindBox.style.display = "block";
+        bindBox.innerHTML = `🔑 一次性安全绑定码：<code>/bind ${escapeHtml(fs.bind_code)}</code>（约 ${Math.max(1, Math.ceil((fs.bind_code_ttl || 600) / 60))} 分钟内有效，防止同租户他人抢注）`;
+      } else {
+        bindBox.style.display = "none";
+      }
+    }
+
     if (fillInputs) {
       document.getElementById("fsEnabled").checked = !!fs.enabled;
       document.getElementById("fsAppId").value = fs.app_id || "";
@@ -1354,17 +1392,15 @@ async function saveFeishuConfig() {
       notify_on_interrupt: document.getElementById("fsNotifyInterrupt").checked,
       notify_on_complete: document.getElementById("fsNotifyComplete").checked,
     };
-    const r = await fetch("/api/feishu/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const d = await r.json();
+    const d = await apiPost("/api/feishu/config", payload);
+    if (d.error && !d.ok) { showToast("❌ " + d.error); return; }
     renderFeishuTopBtn(d);
     document.getElementById("fsAppSecret").value = "";
     showToast(d.enabled ? "⏳ 配置已保存，正在建立飞书长连接..." : "✅ 已保存并停用飞书连接");
     setTimeout(() => refreshFeishuStatus(false), 2200);
     setTimeout(() => refreshFeishuStatus(false), 5000);
+  } catch (e) {
+    showToast("❌ 保存异常: " + String(e));
   } finally {
     btn.disabled = false;
     btn.textContent = "💾 保存并连接";
@@ -1372,10 +1408,38 @@ async function saveFeishuConfig() {
 }
 
 async function testFeishuPush() {
-  const r = await fetch("/api/feishu/test", { method: "POST" });
-  const d = await r.json();
-  showToast(d.ok ? "✅ 测试卡片已发往你的飞书！" : "❌ " + (d.error || "发送失败"));
+  try {
+    const d = await apiPost("/api/feishu/test");
+    showToast(d.ok ? "✅ 测试卡片已发往你的飞书！" : "❌ " + (d.error || "发送失败"));
+  } catch (e) {
+    showToast("❌ 发送异常: " + String(e));
+  }
 }
+
+/* Safe Delegated Click Handler (replaces inline onclick string interpolation) */
+document.addEventListener("click", (e) => {
+  const target = e.target.closest("[data-action]");
+  if (!target) return;
+  const action = target.dataset.action;
+  if (action === "open-file") {
+    e.preventDefault();
+    openFileModal(target.dataset.path || "", target.dataset.wt || "auto");
+  } else if (action === "select-thread") {
+    selectThread(target.dataset.thread || "room-main");
+  } else if (action === "open-log") {
+    openLogModal(target.dataset.run || "");
+  } else if (action === "cancel-run") {
+    cancelRun(target.dataset.run || "");
+  } else if (action === "show-diff") {
+    showDiff(target.dataset.wt || "main");
+  } else if (action === "prefill-task") {
+    prefillTaskPrompt(target.dataset.id || "", target.dataset.assignee || "", target.dataset.title || "");
+  } else if (action === "bead-close") {
+    beadAction(target.dataset.id || "", "close");
+  } else if (action === "apply-suggestion") {
+    applySuggestion(parseInt(target.dataset.idx || "0", 10));
+  }
+});
 
 /* Event Bindings */
 document.getElementById("projectSelect").addEventListener("change", (e) => switchProject(e.target.value));
